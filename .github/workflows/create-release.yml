@@ -129,6 +129,10 @@ jobs:
         run: dotnet publish -c Release --self-contained -r win-x64 -o publish
         shell: pwsh
 
+      - name: Bundle FFmpeg
+        run: ./scripts/bundle-ffmpeg.ps1 -Destination ./publish
+        shell: pwsh
+
       - name: Package with vpk for Final Release
         run: vpk pack -u ScreenLoop -v ${{ steps.extract_final_version.outputs.final_version_number }} -p ./publish -e ScreenLoop.exe -o ./output --packTitle "ScreenLoop" --noPortable
         shell: pwsh

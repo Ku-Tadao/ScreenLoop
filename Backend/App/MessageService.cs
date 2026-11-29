@@ -459,7 +459,15 @@ namespace ScreenLoop.Backend.App
                     }
                 }
 
-                await ClipService.CreateClips(segments);
+                int? maxSizeMb = null;
+                if (message.TryGetProperty("MaxSizeMb", out var sizeElement) && sizeElement.ValueKind != JsonValueKind.Null)
+                {
+                    maxSizeMb = sizeElement.ValueKind == JsonValueKind.Number && sizeElement.TryGetInt32(out int size)
+                        ? size
+                        : 0;
+                }
+
+                await ClipService.CreateClips(segments, maxSizeMb);
             }
             else
             {

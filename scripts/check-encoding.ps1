@@ -34,6 +34,14 @@ settings.ClipEncoder = "cpu";
 settings.ClipCodec = "h264";
 settings.ClipQualityCpu = 63;
 Check("-c:v libx264 -preset veryfast -crf 51");
+var (videoKbps, audioKbps) = EncodingArgs.GetClipBitrates(2000, 3, "128k");
+if ((videoKbps, audioKbps) != (1616, 128)) throw new Exception("The budget must include all audio tracks.");
+if (EncodingArgs.GetVideoCodecArgs(settings, GpuVendor.Unknown, videoKbps) != "-c:v libx264 -preset veryfast -b:v 1616k")
+    throw new Exception("The clip size budget must override the encoder's quality mode.");
+if (EncodingArgs.GetClipBitrates(240, 3, "128k") != (162, 26))
+    throw new Exception("A tight budget must reduce audio bitrate as well as video bitrate.");
+if (EncodingArgs.GetClipBitrates(100, 3, "128k").VideoKbps >= 100)
+    throw new Exception("An infeasible budget must stay below the video bitrate minimum.");
 foreach (var codec in new[] { "h264", "h265", "av1" })
 foreach (var vendor in Enum.GetValues<GpuVendor>()) {
     settings.ClipEncoder = "gpu";

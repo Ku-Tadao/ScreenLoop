@@ -9,12 +9,13 @@ namespace ScreenLoop.Backend.Media
     /// </summary>
     internal static class EncodingArgs
     {
-        public static string GetVideoCodecArgs(Settings settings, GpuVendor gpuVendor)
+        public static string GetVideoCodecArgs(Settings settings, GpuVendor gpuVendor, int? videoKbps = null)
         {
             string codec = settings.ClipCodec.ToLowerInvariant();
             string preset = settings.ClipPreset.ToLowerInvariant();
-            bool targetBitrate = settings.ClipVideoBitrate > 0;
-            string bitrate = targetBitrate ? $"-b:v {Math.Clamp(settings.ClipVideoBitrate, 100, 100000)}k" : "";
+            int configuredBitrate = videoKbps ?? settings.ClipVideoBitrate;
+            bool targetBitrate = configuredBitrate > 0;
+            string bitrate = targetBitrate ? $"-b:v {Math.Clamp(configuredBitrate, 100, 100000)}k" : "";
             int gpuQuality = Math.Clamp(settings.ClipQualityGpu, 0, 51);
             string hardwareCodec = codec switch { "av1" => "av1", "h265" => "hevc", _ => "h264" };
 
@@ -81,13 +82,25 @@ namespace ScreenLoop.Backend.Media
             };
         }
 
-        public static string GetAudioCodecArgs(Settings settings)
+        public static string GetAudioCodecArgs(Settings settings, int? audioKbps = null)
         {
             string codec = settings.ClipAudioCodec.Equals("opus", StringComparison.OrdinalIgnoreCase)
                 ? "libopus"
                 : "aac";
 
-            return $"-c:a {codec} -b:a {settings.ClipAudioQuality}";
+            return $"-c:a {codec} -b:a {GetAudioBitrate(settings, audioKbps)}";
+        }
+
+        public static string GetAudioBitrate(Settings settings, int? audioKbps) =>
+            audioKbps is int kbps ? $"{kbps}k" : settings.ClipAudioQuality;
+
+        public static (int VideoKbps, int AudioKbps) GetClipBitrates(double totalKbps, int audioTracks, string audioQuality)
+        {
+            int preferredAudioKbps = int.TryParse(audioQuality.TrimEnd('k', 'K'), out int kbps) && kbps > 0
+                ? Math.Max(16, kbps) : 128;
+            int audioKbps = (int)Math.Clamp(totalKbps / 3 / audioTracks, 16, preferredAudioKbps);
+            int videoKbps = (int)Math.Clamp(totalKbps - (double)audioKbps * audioTracks, 0, 100000);
+            return (videoKbps, audioKbps);
         }
 
         /// <summary>

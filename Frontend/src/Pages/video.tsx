@@ -50,6 +50,15 @@ import SegmentCard from '../Components/SegmentCard';
 import { useAudioTracks } from '../Hooks/useAudioTracks';
 import { AnimatePresence, motion } from 'framer-motion';
 import Button from '../Components/Button';
+import DropdownSelect from '../Components/DropdownSelect';
+
+const clipSizeOptions = [
+  { value: '', label: 'No size limit' },
+  { value: '20', label: '20 MB' },
+  { value: '50', label: '50 MB' },
+  { value: '100', label: '100 MB' },
+  { value: 'custom', label: 'Custom size' },
+];
 
 const Crosshair2Dot = React.forwardRef<SVGSVGElement, React.ComponentProps<typeof Icon>>(
   (props, ref) => <Icon {...props} ref={ref} iconNode={crosshair2Dot} />,
@@ -385,6 +394,12 @@ export default function VideoComponent({ video }: { video: Content }) {
   const [isPlaying, setIsPlaying] = useState(false);
   const [showNoSegmentsIndicator, setShowNoSegmentsIndicator] = useState(false);
   const [isClipCreatePending, setIsClipCreatePending] = useState(false);
+  const [clipSizeOption, setClipSizeOption] = useState('');
+  const [customClipSize, setCustomClipSize] = useState('');
+  const maxClipSizeMb = Number(clipSizeOption === 'custom' ? customClipSize : clipSizeOption);
+  const invalidClipSize =
+    clipSizeOption === 'custom' &&
+    (!Number.isInteger(maxClipSizeMb) || maxClipSizeMb < 1 || maxClipSizeMb > 2147483647);
   const [volume, setVolume] = useState(() => {
     // Initialize volume from localStorage or default to 1
     const savedVolume = localStorage.getItem('ScreenLoop-volume');
@@ -1138,7 +1153,7 @@ export default function VideoComponent({ video }: { video: Content }) {
 
   // Create a clip from current segments
   const handleCreateClip = () => {
-    if (!isConnected) return;
+    if (!isConnected || invalidClipSize) return;
     if (isClipCreatePending || Object.keys(clippingProgress).length > 0) {
       return;
     }
@@ -1150,6 +1165,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     }
 
     const params = {
+      MaxSizeMb: maxClipSizeMb || undefined,
       Segments: segments.map((s) => ({
         id: s.id,
         type: s.type,
@@ -2164,8 +2180,8 @@ export default function VideoComponent({ video }: { video: Content }) {
               </div>
             );
           })()}
-        <div className="flex items-center justify-between gap-4 py-1 shrink-0">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-3">
             <div className="flex items-center border rounded-lg join bg-base-300 border-base-400">
               <button
                 onClick={() => skipTime(-5)}
@@ -2214,6 +2230,30 @@ export default function VideoComponent({ video }: { video: Content }) {
             )}
             {(video.type === 'Session' || video.type === 'Buffer') && (
               <>
+                <div className="flex items-center gap-2">
+                  <DropdownSelect
+                    items={clipSizeOptions}
+                    value={clipSizeOption}
+                    onChange={setClipSizeOption}
+                    ariaLabel="Clip size limit"
+                    buttonClassName="btn btn-sm h-10 border-base-400 justify-between"
+                  />
+                  {clipSizeOption === 'custom' && (
+                    <input
+                      type="number"
+                      min={1}
+                      max={2147483647}
+                      step={1}
+                      aria-label="Custom clip size limit in MB"
+                      aria-invalid={invalidClipSize}
+                      title="Enter a whole number of MB greater than zero"
+                      placeholder="MB"
+                      className="input input-sm h-10 w-24 rounded-lg"
+                      value={customClipSize}
+                      onChange={(event) => setCustomClipSize(event.target.value)}
+                    />
+                  )}
+                </div>
                 <Button
                   variant="primary"
                   size="sm"
@@ -2221,7 +2261,10 @@ export default function VideoComponent({ video }: { video: Content }) {
                   onClick={handleCreateClip}
                   loading={isClipCreatePending}
                   disabled={
-                    !isConnected || isClipCreatePending || Object.keys(clippingProgress).length > 0
+                    !isConnected ||
+                    invalidClipSize ||
+                    isClipCreatePending ||
+                    Object.keys(clippingProgress).length > 0
                   }
                   title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
                 >

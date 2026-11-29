@@ -13,13 +13,13 @@ namespace ScreenLoop.Backend.Media
 {
     public static class ClipService
     {
-        // Dictionary to store active FFmpeg processes
-        private static readonly Dictionary<int, List<Process>> ActiveFFmpegProcesses = new Dictionary<int, List<Process>>();
-        // Lock for thread safety
         private static readonly object ProcessLock = new object();
-        private static int ActiveClipJobCount = 0;
+        private static int ActiveClipJobCount;
+        private static int? ActiveClipId;
+        private static Process? ActiveFFmpegProcess;
+        private static volatile bool ClipCancelled;
 
-        public static async Task CreateClips(List<Segment> segments)
+        public static async Task CreateClips(List<Segment> segments, int? maxSizeMb = null)
         {
             if (Interlocked.Exchange(ref ActiveClipJobCount, 1) == 1)
             {
@@ -32,9 +32,16 @@ namespace ScreenLoop.Backend.Media
             }
 
             int id = Guid.NewGuid().GetHashCode();
+            lock (ProcessLock)
+            {
+                ActiveClipId = id;
+                ClipCancelled = false;
+            }
+
             List<string> tempClipFiles = new List<string>();
             string? concatFilePath = null;
-            string? outputFilePath = null;
+            string? stagedClipPath = null;
+            string? publishedClipPath = null;
 
             try
             {
@@ -60,12 +67,15 @@ namespace ScreenLoop.Backend.Media
                 }
 
                 double totalDuration = segments.Sum(s => s.EndTime - s.StartTime);
-                if (totalDuration <= 0)
+                if (!double.IsFinite(totalDuration) || totalDuration <= 0)
                 {
                     Log.Error("Total clip duration is zero or negative.");
                     await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = -1, segments, error = "Invalid clip duration" });
                     return;
                 }
+
+                if (maxSizeMb is < 1)
+                    throw new ArgumentException("Enter a whole number of MB greater than zero.");
 
                 // Use game from first segment for the output folder
                 var firstSegment = segments.FirstOrDefault();
@@ -83,11 +93,13 @@ namespace ScreenLoop.Backend.Media
                 // Read per-segment audio track names and build union layout.
                 // Volume overrides count as well as mutes: without the source track names,
                 // ExtractClip cannot build the per-track filter and would silently drop them.
+                var settings = Settings.Instance;
+                bool keepSeparateAudioTracks = settings.ClipKeepSeparateAudioTracks;
                 bool anySegmentHasAudioOverrides = segments.Any(s =>
                     (s.MutedAudioTracks != null && s.MutedAudioTracks.Count > 0) ||
                     (s.AudioTrackVolumes != null && s.AudioTrackVolumes.Any(v => Math.Abs(v.Value - 1.0) > 0.001)));
                 var perSegmentTrackNames = new List<List<string>?>();
-                if (Settings.Instance.ClipKeepSeparateAudioTracks || anySegmentHasAudioOverrides)
+                if (keepSeparateAudioTracks || anySegmentHasAudioOverrides)
                 {
                     foreach (var seg in segments)
                         perSegmentTrackNames.Add(GetSourceAudioTrackNames(seg));
@@ -98,134 +110,147 @@ namespace ScreenLoop.Backend.Media
                 }
 
                 // Union of all track names across sources -- used to normalise every temp clip to the same stream layout
-                List<string>? unionAudioLayout = Settings.Instance.ClipKeepSeparateAudioTracks
+                List<string>? unionAudioLayout = keepSeparateAudioTracks
                     ? BuildUnionAudioLayout(perSegmentTrackNames)
                     : null;
 
-                double processedDuration = 0;
-                int segmentIndex = 0;
-                foreach (var segment in segments)
+                long? sizeLimitBytes = maxSizeMb * 1000000L;
+                int audioTracks = unionAudioLayout?.Count ?? 1;
+                // Allow room for MP4 headers and bitrate variance.
+                double totalKbps = (sizeLimitBytes ?? 0) * 8.0 / totalDuration / 1000 * 0.97;
+                int[] progressSteps = sizeLimitBytes.HasValue ? [0, 75, 87, 95] : [0, 95];
+                int maxAttempts = progressSteps.Length - 1;
+                for (int attempt = 0; attempt < maxAttempts; attempt++)
                 {
-                    // Use the actual file path from metadata when available, fall back to reconstructed path
-                    string inputFilePath;
-                    if (!string.IsNullOrEmpty(segment.FilePath) && File.Exists(segment.FilePath))
+                    int? videoKbps = null;
+                    int? audioKbps = null;
+                    if (sizeLimitBytes.HasValue)
                     {
-                        inputFilePath = segment.FilePath;
+                        (videoKbps, audioKbps) = EncodingArgs.GetClipBitrates(totalKbps, audioTracks, settings.ClipAudioQuality);
+                        if (videoKbps < 100)
+                            throw new InvalidOperationException($"The clip cannot fit in {maxSizeMb} MB. Shorten it or choose a larger limit.");
+                    }
+
+                    int progressStart = progressSteps[attempt];
+                    int progressEnd = progressSteps[attempt + 1];
+                    double processedDuration = 0;
+                    int segmentIndex = 0;
+                    foreach (var segment in segments)
+                    {
+                        // Use the actual file path from metadata when available, fall back to reconstructed path
+                        string inputFilePath;
+                        if (!string.IsNullOrEmpty(segment.FilePath) && File.Exists(segment.FilePath))
+                        {
+                            inputFilePath = segment.FilePath;
+                        }
+                        else
+                        {
+                            string inputGameFolder = StorageService.SanitizeGameNameForFolder(segment.Game);
+                            var segmentType = Enum.Parse<Content.ContentType>(segment.Type);
+                            string inputFolderName = FolderNames.GetVideoFolderName(segmentType);
+                            inputFilePath = PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{segment.FileName}.mp4");
+                        }
+                        if (!File.Exists(inputFilePath))
+                        {
+                            if (sizeLimitBytes.HasValue)
+                                throw new FileNotFoundException($"Source file for {segment.FileName} is missing.");
+
+                            Log.Information($"Input video file not found: {inputFilePath}");
+                            segmentIndex++;
+                            continue;
+                        }
+
+                        string tempFileName = PathUtils.Combine(Path.GetTempPath(), $"clip{Guid.NewGuid()}.mp4");
+                        tempClipFiles.Add(tempFileName);
+                        double clipDuration = segment.EndTime - segment.StartTime;
+
+                        List<string>? segmentTrackNames = perSegmentTrackNames[segmentIndex];
+
+                        await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, unionAudioLayout, videoKbps, audioKbps, progress =>
+                        {
+                            double clampedProgress = Math.Clamp(progress, 0, 1);
+                            double currentProgress = progressStart + (processedDuration + clampedProgress * clipDuration) / totalDuration * (progressEnd - progressStart);
+                            _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = currentProgress, segments });
+                        });
+
+                        // Verify the temp file was created successfully
+                        if (!File.Exists(tempFileName))
+                        {
+                            Log.Error($"Failed to create temp clip file: {tempFileName}");
+                            throw new Exception($"Failed to extract clip from {segment.FileName}");
+                        }
+
+                        processedDuration += clipDuration;
+                        segmentIndex++;
+                    }
+
+                    if (!tempClipFiles.Any())
+                    {
+                        Log.Error("No valid clips were extracted.");
+                        await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = -1, segments, error = "No valid clips were extracted" });
+                        return;
+                    }
+
+                    await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = progressEnd, segments });
+                    if (tempClipFiles.Count == 1)
+                    {
+                        stagedClipPath = tempClipFiles[0];
+                        tempClipFiles.Clear();
                     }
                     else
                     {
-                        string inputGameFolder = StorageService.SanitizeGameNameForFolder(segment.Game);
-                        var segmentType = Enum.Parse<Content.ContentType>(segment.Type);
-                        string inputFolderName = FolderNames.GetVideoFolderName(segmentType);
-                        inputFilePath = PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{segment.FileName}.mp4");
-                    }
-                    if (!File.Exists(inputFilePath))
-                    {
-                        Log.Information($"Input video file not found: {inputFilePath}");
-                        segmentIndex++;
-                        continue;
-                    }
+                        concatFilePath ??= PathUtils.Combine(Path.GetTempPath(), $"concat_list_{Guid.NewGuid()}.txt");
+                        // The concat demuxer needs each entry quoted and terminated.
+                        await File.WriteAllLinesAsync(concatFilePath, tempClipFiles.Select(f => $"file '{f.Replace("\\", "\\\\").Replace("'", "\\'")}'"));
 
-                    string tempFileName = PathUtils.Combine(Path.GetTempPath(), $"clip{Guid.NewGuid()}.mp4");
-                    double clipDuration = segment.EndTime - segment.StartTime;
-
-                    List<string>? segmentTrackNames = perSegmentTrackNames[segmentIndex];
-                    List<string>? targetLayout = Settings.Instance.ClipKeepSeparateAudioTracks ? unionAudioLayout : null;
-
-                    await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, targetLayout, progress =>
-                    {
-                        double clampedProgress = Math.Min(progress, 1.0);
-                        double currentProgress = (processedDuration + (clampedProgress * clipDuration)) / totalDuration * 95;
-                        _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = currentProgress, segments });
-                    });
-
-                    // Verify the temp file was created successfully
-                    if (!File.Exists(tempFileName))
-                    {
-                        Log.Error($"Failed to create temp clip file: {tempFileName}");
-                        throw new Exception($"Failed to extract clip from {segment.FileName}");
-                    }
-
-                    processedDuration += clipDuration;
-                    tempClipFiles.Add(tempFileName);
-                    segmentIndex++;
-                }
-
-                if (!tempClipFiles.Any())
-                {
-                    Log.Error("No valid clips were extracted.");
-                    await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = -1, segments, error = "No valid clips were extracted" });
-                    return;
-                }
-
-                _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 96, segments });
-
-                string outputFileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
-                outputFilePath = PathUtils.Combine(outputFolder, outputFileName);
-
-                if (tempClipFiles.Count == 1)
-                {
-                    File.Move(tempClipFiles[0], outputFilePath);
-                    tempClipFiles.Clear();
-                }
-                else
-                {
-                    concatFilePath = PathUtils.Combine(Path.GetTempPath(), $"concat_list_{Guid.NewGuid()}.txt");
-                    // The concat demuxer needs each entry quoted and terminated; a missing
-                    // closing quote makes ffmpeg reject the whole list.
-                    await File.WriteAllLinesAsync(concatFilePath, tempClipFiles.Select(f => $"file '{f.Replace("\\", "\\\\").Replace("'", "\\'")}'"));
-
-                    try
-                    {
-                        string mapAllArg = unionAudioLayout != null ? "-map 0 " : "";
-                        string concatMetadataArgs = "";
-                        // When multi-track is active, re-encode audio during concat to fix
-                        // DTS misalignment between streams (different seek offsets cause
-                        // slightly different AAC frame counts per stream).
-                        // Video is always stream-copied.
-                        string codecArg = unionAudioLayout != null
-                            ? $"-c:v copy -c:a aac -b:a {Settings.Instance.ClipAudioQuality} "
-                            : "-c copy ";
+                        stagedClipPath = PathUtils.Combine(Path.GetTempPath(), $"clip{Guid.NewGuid()}.mp4");
+                        string concatArgs = "-c copy ";
                         if (unionAudioLayout != null)
                         {
-                            concatMetadataArgs = string.Join(" ", unionAudioLayout.Select((name, i) => $"-metadata:s:a:{i} title=\"{name}\"")) + " ";
+                            // Re-encode multi-track audio to fix DTS misalignment between streams.
+                            string audioBitrate = EncodingArgs.GetAudioBitrate(settings, audioKbps);
+                            string metadataArgs = string.Join(" ", unionAudioLayout.Select((name, i) => $"-metadata:s:a:{i} title=\"{name}\""));
+                            concatArgs = $"-map 0 -c:v copy -c:a aac -b:a {audioBitrate} {metadataArgs} ";
                         }
-                        await FFmpegService.RunWithProgress(id,
-                            $"-y -f concat -safe 0 -i \"{concatFilePath}\" {mapAllArg}{codecArg}{concatMetadataArgs}-avoid_negative_ts make_zero -movflags +faststart \"{outputFilePath}\"",
-                            totalDuration,
-                            progress => { },
-                            process =>
-                            {
-                                lock (ProcessLock)
-                                {
-                                    if (!ActiveFFmpegProcesses.ContainsKey(id))
-                                    {
-                                        ActiveFFmpegProcesses[id] = new List<Process>();
-                                    }
-                                    ActiveFFmpegProcesses[id].Add(process);
-                                    Log.Information($"[Clip {id}] Tracking concatenation FFmpeg process (PID: {process.Id})");
-                                }
-                            }
-                        );
+
+                        await RunClipEncode(id,
+                            $"-y -f concat -safe 0 -i \"{concatFilePath}\" {concatArgs}-avoid_negative_ts make_zero -movflags +faststart \"{stagedClipPath}\"",
+                            totalDuration, _ => { });
                     }
-                    finally
-                    {
-                        lock (ProcessLock)
-                        {
-                            ActiveFFmpegProcesses.Remove(id);
-                        }
-                    }
+
+                    long actualSize = new FileInfo(stagedClipPath).Length;
+                    if (!sizeLimitBytes.HasValue || actualSize <= sizeLimitBytes.Value)
+                        break;
+
+                    Log.Information("[Clip {ClipId}] Size attempt {Attempt}: {Size} bytes exceeds {Limit}", id, attempt + 1, actualSize, sizeLimitBytes.Value);
+                    if (attempt + 1 == maxAttempts)
+                        throw new InvalidOperationException($"The clip cannot fit in {maxSizeMb} MB. Shorten it or choose a larger limit.");
+
+                    // If the encoder missed its target, use the measured size to lower the next budget.
+                    totalKbps = Math.Min(totalKbps, videoKbps!.Value + (double)audioKbps!.Value * audioTracks)
+                        * Math.Min(0.85, (double)sizeLimitBytes.Value / actualSize * 0.95);
+                    SafeDelete(stagedClipPath);
+                    stagedClipPath = null;
+                    tempClipFiles.ForEach(SafeDelete);
+                    tempClipFiles.Clear();
                 }
 
-                _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 97, segments });
+                if (stagedClipPath == null)
+                    throw new InvalidOperationException("Failed to create final clip file");
 
-                if (!File.Exists(outputFilePath))
+                string outputFileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
+                string outputFilePath = PathUtils.Combine(outputFolder, outputFileName);
+                lock (ProcessLock)
                 {
-                    throw new Exception("Failed to create final clip file");
+                    if (ClipCancelled)
+                        throw new OperationCanceledException();
+
+                    File.Move(stagedClipPath, outputFilePath);
+                    publishedClipPath = outputFilePath;
+                    ActiveClipId = null;
                 }
 
                 await EnsureFileReady(outputFilePath);
-
                 _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 98, segments });
 
                 await ContentService.CreateMetadataFile(outputFilePath, Content.ContentType.Clip, firstSegment?.Game!, null, firstSegment?.Title, igdbId: firstSegment?.IgdbId, audioTrackNames: unionAudioLayout, isFavorite: true);
@@ -237,15 +262,20 @@ namespace ScreenLoop.Backend.Media
                 await SettingsService.LoadContentFromFolderIntoState();
                 await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 100, segments });
             }
+            catch (Exception) when (ClipCancelled)
+            {
+                Log.Information("[Clip {ClipId}] Cancelled", id);
+                await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 100, segments = Array.Empty<Segment>() });
+            }
             catch (Exception ex)
             {
                 Log.Error($"[Clip {id}] Error creating clip: {ex.Message}");
                 Log.Error($"[Clip {id}] Stack trace: {ex.StackTrace}");
 
                 // Clean up any partially created output file
-                if (!string.IsNullOrEmpty(outputFilePath))
+                if (publishedClipPath != null)
                 {
-                    SafeDelete(outputFilePath);
+                    SafeDelete(publishedClipPath);
                 }
 
                 string cardError = ex.Message;
@@ -264,23 +294,31 @@ namespace ScreenLoop.Backend.Media
             }
             finally
             {
-                Interlocked.Exchange(ref ActiveClipJobCount, 0);
+                lock (ProcessLock)
+                {
+                    ActiveClipId = null;
+                }
+                if (stagedClipPath != null)
+                    SafeDelete(stagedClipPath);
+
                 // Always cleanup temp files
                 tempClipFiles.ForEach(SafeDelete);
                 if (!string.IsNullOrEmpty(concatFilePath))
                 {
                     SafeDelete(concatFilePath);
                 }
+                Interlocked.Exchange(ref ActiveClipJobCount, 0);
             }
         }
 
         private static async Task ExtractClip(int clipId, string inputFilePath, string outputFilePath, double startTime, double endTime,
-                            List<string>? audioTrackNames, List<int>? mutedAudioTracks, Dictionary<int, double>? audioTrackVolumes, List<string>? targetAudioLayout, Action<double> progressCallback)
+                            List<string>? audioTrackNames, List<int>? mutedAudioTracks, Dictionary<int, double>? audioTrackVolumes, List<string>? targetAudioLayout,
+                            int? videoKbps, int? audioKbps, Action<double> progressCallback)
         {
             double duration = endTime - startTime;
             var settings = Settings.Instance;
 
-            string videoCodecArgs = EncodingArgs.GetVideoCodecArgs(settings, DetectGpuVendor());
+            string videoCodecArgs = EncodingArgs.GetVideoCodecArgs(settings, DetectGpuVendor(), videoKbps);
 
             string fpsArg = settings.ClipFps > 0 ? $"-r {settings.ClipFps}" : "";
 
@@ -534,92 +572,62 @@ namespace ScreenLoop.Backend.Media
             // The concat demuxer then uses the first clip's stream params for subsequent clips, playing
             // mismatched samples at the wrong rate (the reported "shrunken audio").
             string audioRateArg = targetAudioLayout != null ? "-ar 48000 " : "";
-            string audioCodecArgs = EncodingArgs.GetAudioCodecArgs(settings);
+            string audioCodecArgs = EncodingArgs.GetAudioCodecArgs(settings, audioKbps);
             string arguments = $"-y {verboseFlag}-ss {startTime.ToString(CultureInfo.InvariantCulture)} -t {duration.ToString(CultureInfo.InvariantCulture)} " +
                              $"-i \"{inputFilePath}\" {extraInputArgs}{filterArgs}{mapArgs}{videoCodecArgs} {fpsArg} " +
                              $"{videoFilterArgs}{audioCodecArgs} {audioRateArg}{metadataArgs}-t {duration.ToString(CultureInfo.InvariantCulture)} -movflags +faststart \"{outputFilePath}\"";
             Log.Information("Extracting clip");
             Log.Information($"FFmpeg arguments: {arguments}");
 
+            await RunClipEncode(clipId, arguments, duration, progressCallback);
+        }
+
+        private static async Task RunClipEncode(int clipId, string arguments, double duration, Action<double> progressCallback)
+        {
+            if (ClipCancelled)
+                throw new OperationCanceledException();
+
             try
             {
                 await FFmpegService.RunWithProgress(clipId, arguments, duration, progressCallback, process =>
                 {
-                    // Track the process so it can be cancelled
                     lock (ProcessLock)
                     {
-                        if (!ActiveFFmpegProcesses.ContainsKey(clipId))
-                        {
-                            ActiveFFmpegProcesses[clipId] = new List<Process>();
-                        }
-                        ActiveFFmpegProcesses[clipId].Add(process);
-                        Log.Information($"[Clip {clipId}] Tracking FFmpeg process (PID: {process.Id})");
+                        ActiveFFmpegProcess = process;
+                        if (ClipCancelled && !process.HasExited)
+                            process.Kill(true);
                     }
                 });
             }
             finally
             {
-                // Clean up the process from tracking after completion or error
                 lock (ProcessLock)
                 {
-                    ActiveFFmpegProcesses.Remove(clipId);
-                    Log.Information($"[Clip {clipId}] Removed from active processes");
+                    ActiveFFmpegProcess = null;
                 }
             }
         }
 
-
-        // Returns a Task rather than being async void so a failure inside surfaces to the
-        // caller instead of crashing the process as an unobserved exception.
-        public static async Task CancelClip(int clipId)
+        public static Task CancelClip(int clipId)
         {
-            Log.Information($"[Clip {clipId}] Cancel requested");
-
-            bool wasCancelled = false;
-
             lock (ProcessLock)
             {
-                if (ActiveFFmpegProcesses.TryGetValue(clipId, out var processes))
+                if (ActiveClipId != clipId)
+                    return Task.CompletedTask;
+
+                ClipCancelled = true;
+                try
                 {
-                    Log.Information($"[Clip {clipId}] Found {processes.Count} active process(es) to cancel");
-
-                    foreach (var process in processes.ToList())
-                    {
-                        try
-                        {
-                            int processId = process.Id; // Capture ID before killing
-
-                            if (!process.HasExited)
-                            {
-                                Log.Information($"[Clip {clipId}] Killing FFmpeg process (PID: {processId})");
-                                process.Kill(true); // Force kill the process and child processes
-                                Log.Information($"[Clip {clipId}] Successfully killed process (PID: {processId})");
-                            }
-                            else
-                            {
-                                Log.Information($"[Clip {clipId}] Process (PID: {processId}) already exited");
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Log.Error($"[Clip {clipId}] Error killing FFmpeg process: {ex.Message}");
-                        }
-                    }
-
-                    ActiveFFmpegProcesses.Remove(clipId);
-                    Log.Information($"[Clip {clipId}] Removed from active processes after cancellation");
-                    wasCancelled = true;
+                    if (ActiveFFmpegProcess is { HasExited: false } process)
+                        process.Kill(true);
                 }
-                else
+                catch (Exception ex)
                 {
-                    Log.Warning($"[Clip {clipId}] No active processes found to cancel (may have already completed)");
+                    Log.Warning(ex, "[Clip {ClipId}] Could not stop FFmpeg", clipId);
                 }
             }
 
-            if (wasCancelled)
-            {
-                await MessageService.SendFrontendMessage("ClipProgress", new { id = clipId, progress = 100, segments = new List<Segment>() });
-            }
+            return Task.CompletedTask;
         }
 
         private static List<string>? BuildUnionAudioLayout(List<List<string>?> perSegmentTrackNames)
