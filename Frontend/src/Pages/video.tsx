@@ -2180,187 +2180,141 @@ export default function VideoComponent({ video }: { video: Content }) {
               </div>
             );
           })()}
-        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-1 shrink-0">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="flex items-center border rounded-lg join bg-base-300 border-base-400">
-              <button
-                onClick={() => skipTime(-5)}
-                className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
-              >
-                <RotateCcw className="w-5 h-5" />
+        <div className="editor-bar shrink-0">
+          <div className="ed-group">
+            <button
+              className="ed-btn"
+              onClick={() => skipTime(-5)}
+              title="Back 5s"
+              aria-label="Back 5 seconds"
+            >
+              <RotateCcw />
+            </button>
+            <button
+              className="ed-btn ed-play"
+              onClick={handlePlayPause}
+              title={isPlaying ? 'Pause' : 'Play'}
+              aria-label={isPlaying ? 'Pause' : 'Play'}
+            >
+              {isPlaying ? <Pause /> : <Play />}
+            </button>
+            <button
+              className="ed-btn"
+              onClick={() => skipTime(5)}
+              title="Forward 5s"
+              aria-label="Forward 5 seconds"
+            >
+              <RotateCw />
+            </button>
+          </div>
+          {(video.type === 'Session' || video.type === 'Buffer') && (
+            <>
+              <button className="ed-btn" onClick={handleAddSegment}>
+                {showNoSegmentsIndicator && <span className="ed-dot animate-pulse" />}
+                <SquarePlus />
+                <span>Add Segment</span>
               </button>
-              <button
-                onClick={handlePlayPause}
-                className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
-                data-tip={isPlaying ? 'Pause' : 'Play'}
-              >
-                {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
-              </button>
-              <button
-                onClick={() => skipTime(5)}
-                className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
-                data-tip="Forward 5s"
-              >
-                <RotateCw className="w-5 h-5" />
-              </button>
-            </div>
-            {(video.type === 'Clip' || video.type === 'Highlight') && (
-              <>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className="h-10 hover:text-accent"
-                  onClick={handleCopyFile}
-                  disabled={!isConnected}
-                  title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
-                >
-                  <label
-                    className={`swap overflow-hidden justify-center ${fileCopied ? 'swap-active' : ''}`}
-                  >
-                    <div className="swap-off">
-                      <Copy className="w-5 h-5" />
-                    </div>
-                    <div className="swap-on">
-                      <Check className="w-5 h-5" />
-                    </div>
-                  </label>
-                  <span>Copy</span>
-                </Button>
-              </>
-            )}
-            {(video.type === 'Session' || video.type === 'Buffer') && (
-              <>
-                <div className="flex items-center gap-2">
-                  <DropdownSelect
-                    items={clipSizeOptions}
-                    value={clipSizeOption}
-                    onChange={setClipSizeOption}
-                    ariaLabel="Clip size limit"
-                    buttonClassName="btn btn-sm h-10 border-base-400 justify-between"
+              <div className="flex items-center gap-2">
+                <DropdownSelect
+                  items={clipSizeOptions}
+                  value={clipSizeOption}
+                  onChange={setClipSizeOption}
+                  ariaLabel="Clip size limit"
+                  buttonClassName="ed-btn ed-select"
+                />
+                {clipSizeOption === 'custom' && (
+                  <input
+                    type="number"
+                    min={1}
+                    max={2147483647}
+                    step={1}
+                    aria-label="Custom clip size limit in MB"
+                    aria-invalid={invalidClipSize}
+                    title="Enter a whole number of MB greater than zero"
+                    placeholder="MB"
+                    className="input input-sm h-9 w-20 rounded-[10px] text-[13px]"
+                    value={customClipSize}
+                    onChange={(event) => setCustomClipSize(event.target.value)}
                   />
-                  {clipSizeOption === 'custom' && (
-                    <input
-                      type="number"
-                      min={1}
-                      max={2147483647}
-                      step={1}
-                      aria-label="Custom clip size limit in MB"
-                      aria-invalid={invalidClipSize}
-                      title="Enter a whole number of MB greater than zero"
-                      placeholder="MB"
-                      className="input input-sm h-10 w-24 rounded-lg"
-                      value={customClipSize}
-                      onChange={(event) => setCustomClipSize(event.target.value)}
-                    />
-                  )}
-                </div>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  className="h-10 gap-1 hover:text-accent"
-                  onClick={handleCreateClip}
-                  loading={isClipCreatePending}
-                  disabled={
-                    !isConnected ||
-                    invalidClipSize ||
-                    isClipCreatePending ||
-                    Object.keys(clippingProgress).length > 0
-                  }
-                  title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
-                >
-                  <Clapperboard className="w-5 h-5" />
-                  <span>{isClipCreatePending ? 'Creating...' : 'Create Clip'}</span>
-                </Button>
-                <div className="indicator">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    className="h-10 gap-1 hover:text-accent"
-                    onClick={handleAddSegment}
-                  >
-                    {showNoSegmentsIndicator && (
-                      <span className="indicator-item badge badge-sm badge-primary animate-pulse"></span>
-                    )}
-                    <SquarePlus className="w-5 h-5" />
-                    <span>Add Segment</span>
-                  </Button>
-                </div>
-              </>
-            )}
-            {video.type === 'Buffer' && (
-              <Button
-                variant="primary"
-                size="sm"
-                className="h-10 hover:text-accent"
-                onClick={handleCopyFile}
-                disabled={!isConnected}
+                )}
+              </div>
+              <button
+                className="ed-btn ed-cta"
+                onClick={handleCreateClip}
+                disabled={
+                  !isConnected ||
+                  invalidClipSize ||
+                  isClipCreatePending ||
+                  Object.keys(clippingProgress).length > 0
+                }
                 title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
               >
-                <label
-                  className={`swap overflow-hidden justify-center ${fileCopied ? 'swap-active' : ''}`}
-                >
-                  <div className="swap-off">
-                    <Copy className="w-5 h-5" />
-                  </div>
-                  <div className="swap-on">
-                    <Check className="w-5 h-5" />
-                  </div>
-                </label>
-                <span>Copy</span>
-              </Button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3">
-            {(video.type === 'Session' || video.type === 'Buffer') && (
-              <>
-                {availableBookmarkTypes.length > 0 && (
-                  <div className="flex items-center h-10 gap-0 px-0 border rounded-lg bg-base-300 join border-base-400">
-                    {availableBookmarkTypes.map((type) => (
-                      <button
-                        key={type}
-                        onClick={() => toggleBookmarkType(type)}
-                        className={`btn btn-sm btn-secondary border-none transition-colors join-item px-2 ${selectedBookmarkTypes.has(type) ? 'text-accent' : 'text-gray-300'}`}
-                      >
-                        {React.createElement(getIconMapping(video.igdbId)[type] || Skull, {
-                          className: 'w-5 h-5',
-                        })}
-                      </button>
-                    ))}
-                  </div>
+                {isClipCreatePending ? (
+                  <span className="loading loading-spinner w-4 h-4" />
+                ) : (
+                  <Clapperboard />
                 )}
-                <div className="flex items-center gap-2 rounded-lg bg-base-300">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    className="h-10 hover:text-accent"
-                    onClick={handleAddBookmark}
-                    disabled={!isConnected}
-                    title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
-                  >
-                    <BookmarkPlus className="w-5 h-5" />
-                  </Button>
-                </div>
-              </>
-            )}
-
-            <div className="flex items-center h-10 gap-1 px-0 border rounded-lg bg-base-300 border-base-400">
-              <button
-                onClick={() => handleZoomChange(false)}
-                className="btn btn-sm btn-secondary disabled:opacity-100 disabled:bg-base-300"
-                disabled={zoom <= 1}
-              >
-                <Minus className="w-4 h-4" />
+                <span>{isClipCreatePending ? 'Creating...' : 'Create Clip'}</span>
               </button>
-              <span className="text-sm font-medium text-center text-gray-300">
-                {zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x
-              </span>
+            </>
+          )}
+          {video.type !== 'Session' && (
+            <button
+              className="ed-btn"
+              onClick={handleCopyFile}
+              disabled={!isConnected}
+              title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
+            >
+              {fileCopied ? <Check className="text-primary" /> : <Copy />}
+              <span>{fileCopied ? 'Copied' : 'Copy'}</span>
+            </button>
+          )}
+
+          <div className="flex items-center gap-2 ml-auto">
+            {(video.type === 'Session' || video.type === 'Buffer') && (
+              <div className="ed-group">
+                {availableBookmarkTypes.map((type) => (
+                  <button
+                    key={type}
+                    onClick={() => toggleBookmarkType(type)}
+                    className={`ed-btn ${selectedBookmarkTypes.has(type) ? 'is-on' : ''}`}
+                    aria-pressed={selectedBookmarkTypes.has(type)}
+                    title={`${type} bookmarks`}
+                  >
+                    {React.createElement(getIconMapping(video.igdbId)[type] || Skull)}
+                  </button>
+                ))}
+                {availableBookmarkTypes.length > 0 && <span className="ed-sep" />}
+                <button
+                  className="ed-btn"
+                  onClick={handleAddBookmark}
+                  disabled={!isConnected}
+                  title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : 'Add bookmark'}
+                  aria-label="Add bookmark"
+                >
+                  <BookmarkPlus />
+                </button>
+              </div>
+            )}
+            <div className="ed-group">
               <button
-                onClick={() => handleZoomChange(true)}
-                className="btn btn-sm btn-secondary"
-                disabled={zoom >= 500}
+                className="ed-btn"
+                onClick={() => handleZoomChange(false)}
+                disabled={zoom <= 1}
+                title="Zoom out"
+                aria-label="Zoom timeline out"
               >
-                <Plus className="w-4 h-4" />
+                <Minus />
+              </button>
+              <span className="ed-zoom">{zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x</span>
+              <button
+                className="ed-btn"
+                onClick={() => handleZoomChange(true)}
+                disabled={zoom >= 500}
+                title="Zoom in"
+                aria-label="Zoom timeline in"
+              >
+                <Plus />
               </button>
             </div>
           </div>

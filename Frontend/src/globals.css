@@ -680,6 +680,132 @@ h3 {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 14%, transparent);
 }
 
+/* ── Editor control bar ────────────────────────────────────────────────── */
+.editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 8px 0 4px;
+}
+.ed-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 13px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--control-fill);
+  color: #c5ced3;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 150ms,
+    border-color 150ms,
+    color 150ms,
+    filter 150ms,
+    transform 100ms;
+}
+.ed-btn svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.75;
+}
+.ed-btn:hover:not(:disabled) {
+  border-color: var(--hairline-strong);
+  background: var(--control-fill-hover);
+  color: var(--color-base-content);
+}
+.ed-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.ed-btn:disabled {
+  opacity: 0.4;
+}
+/* The one filled control on the bar: everything else stays quiet around it. */
+.ed-cta,
+.ed-cta:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--color-primary);
+  color: var(--color-primary-content);
+  font-weight: 600;
+}
+.ed-cta:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.ed-select {
+  width: 100%;
+  min-width: 148px;
+  padding-right: 9px;
+  justify-content: space-between;
+}
+.ed-select > span:first-child {
+  color: inherit;
+}
+.ed-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 22%, transparent);
+}
+/* Related icon controls share one tray instead of each carrying its own box. */
+.ed-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 3px;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  background: var(--control-fill);
+}
+.ed-group .ed-btn {
+  height: 28px;
+  min-width: 30px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+}
+.ed-group .ed-btn:hover:not(:disabled) {
+  background: var(--control-fill-hover);
+}
+.ed-group .ed-btn.ed-play {
+  min-width: 38px;
+  background: rgb(255 255 255 / 0.1);
+  color: var(--color-base-content);
+}
+.ed-group .ed-btn.ed-play:hover {
+  background: rgb(255 255 255 / 0.16);
+}
+.ed-group .ed-btn.is-on {
+  background: color-mix(in srgb, var(--color-primary) 13%, transparent);
+  color: var(--color-primary);
+}
+.ed-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--hairline-strong);
+}
+.ed-zoom {
+  min-width: 38px;
+  color: var(--color-screen-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
 /* ── Floating layers ───────────────────────────────────────────────────── */
 .dropdown-content {
   border-color: var(--hairline-strong) !important;
