@@ -73,6 +73,6 @@ ScreenLoop is GPLv2 licensed. See [LICENSE.GPL2](LICENSE.GPL2).
 
 ## Credits
 
-- [OBS Studio](https://obsproject.com), capture engine.
+- [OBS Studio](https://obsproject.com), capture engine. ScreenLoop downloads its own build from [screenloop-obs](https://github.com/Ku-Tadao/screenloop-obs).
 - [ObsKit.NET](https://github.com/Segergren/ObsKit.NET), C# bindings for OBS.
 - [FFmpeg](https://ffmpeg.org), clip processing and compact exports.

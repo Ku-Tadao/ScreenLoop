@@ -56,9 +56,8 @@ namespace ScreenLoop.Backend.Recorder
         private static readonly List<AudioOutputCapture> _desktopSources = [];
 
         // Per-app audio (AudioOutputMode.PerApp): one source per app, added as apps start playing sound.
-        // Track 1 is the full mix. 6 is the stock OBS limit; ApplyTrackLimitPatch raises it.
+        // Track 1 is the full mix. Stock OBS allows 6 tracks; ScreenLoop's own OBS build allows 24.
         private static int MaxAudioTracks = 6;
-        private const int PatchedAudioTracks = 24; // MAX_AUDIO_MIXES in obs-track-patch
         private const string OtherAppsTrackName = "Other apps";
         private static readonly object _appAudioLock = new();
         private static readonly Dictionary<string, Source> _appSources = new(StringComparer.OrdinalIgnoreCase);
@@ -240,7 +239,6 @@ namespace ScreenLoop.Backend.Recorder
             try
             {
                 await CheckIfExistsOrDownloadAsync();
-                ApplyTrackLimitPatch();
             }
             catch (Exception ex)
             {
@@ -301,6 +299,12 @@ namespace ScreenLoop.Backend.Recorder
 
                 InstalledOBSVersion = Obs.Version;
                 Log.Information("OBS version: " + InstalledOBSVersion);
+
+                // ScreenLoop's OBS build (github.com/Ku-Tadao/screenloop-obs) is compiled with a 24-track
+                // limit and labels itself "-screenloop". Any other obs.dll keeps the stock limit.
+                MaxAudioTracks = InstalledOBSVersion?.EndsWith("-screenloop") == true ? 24 : 6;
+                AppState.Instance.MaxAudioTracks = MaxAudioTracks;
+                Log.Information($"OBS audio track limit: {MaxAudioTracks}");
 
                 // Set available encoders in state
                 SetAvailableEncodersInState();
@@ -1364,7 +1368,7 @@ namespace ScreenLoop.Backend.Recorder
         {
             try
             {
-                const string catalogUrl = "https://segra.tv/api/obs/versions";
+                const string catalogUrl = "https://raw.githubusercontent.com/Ku-Tadao/screenloop-obs/main/versions.json";
                 using HttpClient client = new();
                 client.DefaultRequestHeaders.Add("User-Agent", "ScreenLoop");
                 var response = await client.GetFromJsonAsync<List<Core.Models.OBSVersion>>(catalogUrl) ?? [];
@@ -1382,56 +1386,6 @@ namespace ScreenLoop.Backend.Recorder
             {
                 Log.Error($"Failed to get available OBS versions: {ex.Message}");
                 SettingsService.SetAvailableOBSVersions(new List<Core.Models.OBSVersion>());
-            }
-        }
-
-        /// <summary>
-        /// Stock OBS records at most 6 audio tracks. obs-track-patch holds OBS files rebuilt with a
-        /// higher limit, one folder per OBS build. They are copied over the stock files when the
-        /// installed obs.dll is exactly the build a folder was made for; any other OBS keeps 6.
-        /// Must run before OBS is loaded. See obs-track-patch/README.md.
-        /// </summary>
-        private static void ApplyTrackLimitPatch()
-        {
-            try
-            {
-                string appDir = AppDomain.CurrentDomain.BaseDirectory;
-                string obsDll = Path.Combine(appDir, "obs.dll");
-                string patchRoot = Path.Combine(appDir, "obs-track-patch");
-                if (!File.Exists(obsDll) || !Directory.Exists(patchRoot)) return;
-
-                static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
-                string installed = Hash(obsDll);
-
-                foreach (string patchDir in Directory.GetDirectories(patchRoot))
-                {
-                    string patchedObsDll = Path.Combine(patchDir, "obs.dll");
-                    string stockHashFile = Path.Combine(patchDir, "stock-obs.sha256");
-                    if (!File.Exists(patchedObsDll) || !File.Exists(stockHashFile)) continue;
-
-                    if (installed != Hash(patchedObsDll))
-                    {
-                        if (!installed.Equals(File.ReadAllText(stockHashFile).Trim(), StringComparison.OrdinalIgnoreCase)) continue;
-
-                        // obs.dll goes last: it is what marks the patch as applied, so a copy that
-                        // fails halfway is retried on the next start.
-                        var files = Directory.GetFiles(patchDir, "*.dll", SearchOption.AllDirectories)
-                            .OrderBy(f => f == patchedObsDll);
-                        foreach (string file in files)
-                            File.Copy(file, Path.Combine(appDir, Path.GetRelativePath(patchDir, file)), true);
-                        Log.Information($"Applied OBS audio track patch {Path.GetFileName(patchDir)}");
-                    }
-
-                    MaxAudioTracks = PatchedAudioTracks;
-                    AppState.Instance.MaxAudioTracks = PatchedAudioTracks;
-                    Log.Information($"OBS audio track limit: {PatchedAudioTracks}");
-                    return;
-                }
-                Log.Information("No audio track patch for this OBS build; limit stays at 6 tracks");
-            }
-            catch (Exception ex)
-            {
-                Log.Warning($"Could not apply the OBS audio track patch: {ex.Message}");
             }
         }
 
@@ -1504,26 +1458,12 @@ namespace ScreenLoop.Backend.Recorder
             if (versionToDownload != null)
             {
                 Log.Information($"Using OBS version: {versionToDownload.Version}");
-                string metadataUrl = versionToDownload.Url;
+                string remoteHash = versionToDownload.Sha256;
+                string actualDownloadUrl = versionToDownload.Url;
 
                 using (var httpClient = new HttpClient())
                 {
                     httpClient.DefaultRequestHeaders.Add("User-Agent", "ScreenLoop");
-                    httpClient.DefaultRequestHeaders.Add("Accept", "application/vnd.github+json");
-                    httpClient.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
-
-                    Log.Information($"Fetching metadata for OBS version {versionToDownload.Version} from {metadataUrl}");
-                    using var metadataResponse = await httpClient.GetAsync(metadataUrl);
-                    metadataResponse.EnsureSuccessStatusCode();
-
-                    var metadata = await metadataResponse.Content.ReadFromJsonAsync<GitHubFileMetadata>();
-                    if (metadata == null || string.IsNullOrWhiteSpace(metadata.Sha) || string.IsNullOrWhiteSpace(metadata.DownloadUrl))
-                    {
-                        throw new InvalidDataException("OBS file metadata was incomplete.");
-                    }
-
-                    string remoteHash = metadata.Sha;
-                    string actualDownloadUrl = metadata.DownloadUrl;
 
                     // Check if we already have the file with the correct hash
                     if (!isUpdate && File.Exists(zipPath) && File.Exists(localHashPath))
@@ -1545,8 +1485,6 @@ namespace ScreenLoop.Backend.Recorder
                     if (needsDownload)
                     {
                         Log.Information($"Downloading OBS version {versionToDownload.Version}");
-
-                        httpClient.DefaultRequestHeaders.Clear();
 
                         // Download with progress reporting
                         using var downloadResponse = await httpClient.GetAsync(actualDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
@@ -1575,6 +1513,18 @@ namespace ScreenLoop.Backend.Recorder
                                     lastReportedProgress = progress;
                                     await SendFrontendMessage("ObsDownloadProgress", new { progress, status = "downloading" });
                                 }
+                            }
+                        }
+
+                        await fileStream.DisposeAsync();
+                        await using (var downloaded = File.OpenRead(zipPath))
+                        {
+                            string actualHash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(downloaded));
+                            if (!actualHash.Equals(remoteHash, StringComparison.OrdinalIgnoreCase))
+                            {
+                                downloaded.Close();
+                                File.Delete(zipPath);
+                                throw new InvalidDataException("The OBS download does not match its published checksum.");
                             }
                         }
 
@@ -1631,14 +1581,6 @@ namespace ScreenLoop.Backend.Recorder
             Log.Error(message);
             await ShowModal("OBS Runtime Unavailable", message, "error");
             AppState.Instance.HasLoadedObs = false;
-        }
-
-        private sealed class GitHubFileMetadata
-        {
-            [JsonPropertyName("sha")]
-            public required string Sha { get; set; }
-            [JsonPropertyName("download_url")]
-            public required string DownloadUrl { get; set; }
         }
 
         public static void PlaySound(string resourceName, int delay = 0)

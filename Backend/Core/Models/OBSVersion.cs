@@ -7,5 +7,6 @@ namespace ScreenLoop.Backend.Core.Models
         public string? SupportsFrom { get; set; }
         public string? SupportsTo { get; set; }
         public required string Url { get; set; }
+        public required string Sha256 { get; set; }
     }
 }
