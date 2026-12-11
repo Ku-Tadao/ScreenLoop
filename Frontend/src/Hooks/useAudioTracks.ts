@@ -527,7 +527,10 @@ export function useAudioTracks(
       const displayTracks: AudioTrackInfo[] = [];
       const initialVolumes: Record<number, number> = {};
 
-      for (let i = 0; i < audioTracks.length; i++) {
+      // Per-app recordings reserve all tracks up front; ones no app ever took are silent and
+      // have no name, so they are left out.
+      const usedTrackCount = Math.min(audioTracks.length, audioTrackNames.length);
+      for (let i = 0; i < usedTrackCount; i++) {
         const trk = audioTracks[i];
         const name = audioTrackNames[i] ?? `Track ${i + 1}`;
 

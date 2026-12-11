@@ -22,6 +22,7 @@ using System.Net.Http.Json;
 using System.Text.Json.Serialization;
 using ScreenLoop.Backend.Media;
 using ScreenLoop.Backend.App;
+using ScreenLoop.Backend.Windows.Audio;
 using ScreenLoop.Backend.Windows.Display;
 using ScreenLoop.Backend.Windows.Input;
 using ScreenLoop.Backend.Windows.Storage;
@@ -53,6 +54,19 @@ namespace ScreenLoop.Backend.Recorder
         private static MonitorCapture? _displaySource;
         private static readonly List<AudioInputCapture> _micSources = [];
         private static readonly List<AudioOutputCapture> _desktopSources = [];
+
+        // Per-app audio (AudioOutputMode.PerApp): one source per app, added as apps start playing sound.
+        // Track 1 is the full mix. 6 is the stock OBS limit; ApplyTrackLimitPatch raises it.
+        private static int MaxAudioTracks = 6;
+        private const int PatchedAudioTracks = 24; // MAX_AUDIO_MIXES in obs-track-patch
+        private const string OtherAppsTrackName = "Other apps";
+        private static readonly object _appAudioLock = new();
+        private static readonly Dictionary<string, Source> _appSources = new(StringComparer.OrdinalIgnoreCase);
+        private static System.Threading.Timer? _appAudioTimer;
+        private static bool _appAudioActive;
+        private static bool _appAudioSeparateTracks;
+        private static int _nextAppTrack; // zero-based track index the next app gets
+        private static List<string> _audioTrackNames = [];
 
         // OBS encoder resources
         private static VideoEncoder? _videoEncoder;
@@ -226,6 +240,7 @@ namespace ScreenLoop.Backend.Recorder
             try
             {
                 await CheckIfExistsOrDownloadAsync();
+                ApplyTrackLimitPatch();
             }
             catch (Exception ex)
             {
@@ -609,7 +624,11 @@ namespace ScreenLoop.Backend.Recorder
                 }
             }
 
-            if (Settings.Instance.OutputDevices != null && Settings.Instance.OutputDevices.Count > 0)
+            // Per-app mode records no output device: a device contains every app again, so each
+            // app would be in the recording twice and muting its track would not remove it.
+            bool perAppAudio = Settings.Instance.AudioOutputMode == AudioOutputMode.PerApp;
+
+            if (!perAppAudio && Settings.Instance.OutputDevices != null && Settings.Instance.OutputDevices.Count > 0)
             {
                 foreach (var deviceSetting in Settings.Instance.OutputDevices)
                 {
@@ -644,15 +663,19 @@ namespace ScreenLoop.Backend.Recorder
                 foreach (var device in Settings.Instance.InputDevices.Where(d => !string.IsNullOrEmpty(d.Id)))
                     audioDeviceNames.Add(device.Name.Replace(" (Default)", "") ?? "Microphone");
             }
-            if (Settings.Instance.OutputDevices != null)
+            if (!perAppAudio && Settings.Instance.OutputDevices != null)
             {
                 foreach (var device in Settings.Instance.OutputDevices.Where(d => !string.IsNullOrEmpty(d.Id)))
                     audioDeviceNames.Add(device.Name.Replace(" (Default)", "") ?? "Desktop Audio");
             }
 
             bool separateTracks = Settings.Instance.EnableSeparateAudioTracks;
-            int maxTracks = 6; // OBS supports up to 6 audio tracks
-            int perSourceTracks = separateTracks ? Math.Min(allAudioSources.Count, maxTracks - 1) : 0; // tracks 2..6 for sources
+            int maxTracks = MaxAudioTracks;
+            // Per-app mode creates every track up front: apps show up during the recording, and an
+            // encoder cannot be added once the output has started.
+            int perSourceTracks = !separateTracks ? 0
+                : perAppAudio ? maxTracks - 1
+                : Math.Min(allAudioSources.Count, maxTracks - 1); // the tracks after the full mix
             int trackCount = 1 + perSourceTracks; // Track 1 is always the full mix
 
             for (int i = 0; i < allAudioSources.Count; i++)
@@ -662,7 +685,7 @@ namespace ScreenLoop.Backend.Recorder
                     // Always include Track 1 (bit 0) as a full mix
                     uint mixersMask = 1u << 0;
 
-                    // If enabled, give first 5 sources their own isolated tracks on 2..6 (bits 1..5)
+                    // If enabled, the first sources each get their own track after the full mix
                     if (separateTracks && i < (maxTracks - 1))
                     {
                         mixersMask |= (uint)(1 << (i + 1));
@@ -692,9 +715,27 @@ namespace ScreenLoop.Backend.Recorder
                     ? "Full Mix"
                     : (t - 1 < audioDeviceNames.Count ? audioDeviceNames[t - 1] : $"Audio Track {t + 1}");
 
-                actualAudioTrackNames.Add(encoderName);
+                // Tracks still waiting for an app get no name; they are named when an app takes them.
+                if (t == 0 || t - 1 < allAudioSources.Count)
+                    actualAudioTrackNames.Add(encoderName);
                 var audioEncoder = AudioEncoder.CreateAac(encoderName, 128, t);
                 _audioEncoders.Add(audioEncoder);
+            }
+
+            lock (_appAudioLock)
+            {
+                _audioTrackNames = actualAudioTrackNames;
+                _appAudioSeparateTracks = separateTracks;
+                _nextAppTrack = 1 + Math.Min(allAudioSources.Count, maxTracks - 1);
+                _appAudioActive = perAppAudio;
+                AppAudioService.Reset();
+            }
+            if (perAppAudio)
+            {
+                AddNewAudioApps(); // apps that already have audio are captured from the first frame
+                // ponytail: 1 s polling, so an app's very first second of sound can be missed.
+                // Switch to IAudioSessionNotification if that gap matters.
+                _appAudioTimer = new System.Threading.Timer(_ => AddNewAudioApps(), null, 1000, 1000);
             }
 
             // Paths for session recordings and buffer, organized by game
@@ -811,6 +852,9 @@ namespace ScreenLoop.Backend.Recorder
                 ExePath = exePath,
                 AudioTrackNames = actualAudioTrackNames
             };
+            // An app may have taken a track since the list above was built.
+            lock (_appAudioLock)
+                AppState.Instance.Recording.AudioTrackNames = _audioTrackNames;
             AppState.Instance.PreRecording = null;
             _ = MessageService.SendStateToFrontend("OBS Start recording");
 
@@ -821,6 +865,70 @@ namespace ScreenLoop.Backend.Recorder
             Log.Information("Recording started: " + videoOutputPath);
             GeneralUtils.SetProcessPriority(ProcessPriorityClass.High);
             return true;
+        }
+
+        /// <summary>
+        /// Per-app audio: gives each app that has an audio session its own source. Runs at
+        /// recording start and then once a second, so apps opened mid-recording are picked up.
+        /// With separate tracks on, apps take the free tracks in the order they appear and the
+        /// last track is shared by every app after that. A track is never handed to another app.
+        /// </summary>
+        private static void AddNewAudioApps()
+        {
+            if (!Monitor.TryEnter(_appAudioLock)) return; // the previous scan is still running
+            try
+            {
+                if (!_appAudioActive || _mainScene == null) return;
+
+                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys))
+                {
+                    try
+                    {
+                        var source = new Source("wasapi_process_output_capture", $"AppAudio_{app.Exe}");
+                        source.Update(s => s.Set("window", app.ObsWindow).Set("priority", 2L)); // 2 = match the window by exe name
+
+                        uint mixers = 1u << 0; // always part of the full mix
+                        string track = "the full mix only";
+                        if (_appAudioSeparateTracks && _nextAppTrack < MaxAudioTracks)
+                        {
+                            mixers |= 1u << _nextAppTrack;
+                            var names = new List<string>(_audioTrackNames);
+                            if (_nextAppTrack < MaxAudioTracks - 1)
+                            {
+                                names.Add(names.Contains(app.Name, StringComparer.OrdinalIgnoreCase) ? $"{app.Name} ({app.Exe})" : app.Name);
+                                _nextAppTrack++;
+                            }
+                            else if (names.Count < MaxAudioTracks)
+                            {
+                                names.Add(OtherAppsTrackName);
+                            }
+                            track = $"track {names.Count} ({names[^1]})";
+
+                            // A new list every time: metadata writers may be reading the old one.
+                            _audioTrackNames = names;
+                            if (AppState.Instance.Recording is { } recording)
+                                recording.AudioTrackNames = names;
+                        }
+                        else if (_appAudioSeparateTracks)
+                        {
+                            Log.Warning($"Per-app audio: no track left for {app.Name}; it is in the full mix only.");
+                        }
+
+                        source.AudioMixers = mixers;
+                        _mainScene.AddSource(source);
+                        _appSources[app.Exe] = source;
+                        Log.Information($"Per-app audio: capturing {app.Name} ({app.Exe}) on {track}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Per-app audio: failed to capture {app.Exe}: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                Monitor.Exit(_appAudioLock);
+            }
         }
 
         public static void AddMonitorCapture()
@@ -1126,6 +1234,14 @@ namespace ScreenLoop.Backend.Recorder
 
         public static void DisposeSources()
         {
+            // Stop looking for apps before the scene goes away; a scan in progress finishes first.
+            lock (_appAudioLock)
+            {
+                _appAudioActive = false;
+                _appAudioTimer?.Dispose();
+                _appAudioTimer = null;
+            }
+
             // Dispose the scene (automatically clears output channel and disposes scene items)
             if (_mainScene != null)
             {
@@ -1177,6 +1293,20 @@ namespace ScreenLoop.Backend.Recorder
                 }
             }
             _desktopSources.Clear();
+
+            // Dispose per-app audio sources
+            foreach (var appSource in _appSources.Values)
+            {
+                try
+                {
+                    appSource.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to dispose app audio source: {ex.Message}");
+                }
+            }
+            _appSources.Clear();
         }
 
         public static void DisposeDisplaySource()
@@ -1252,6 +1382,56 @@ namespace ScreenLoop.Backend.Recorder
             {
                 Log.Error($"Failed to get available OBS versions: {ex.Message}");
                 SettingsService.SetAvailableOBSVersions(new List<Core.Models.OBSVersion>());
+            }
+        }
+
+        /// <summary>
+        /// Stock OBS records at most 6 audio tracks. obs-track-patch holds OBS files rebuilt with a
+        /// higher limit, one folder per OBS build. They are copied over the stock files when the
+        /// installed obs.dll is exactly the build a folder was made for; any other OBS keeps 6.
+        /// Must run before OBS is loaded. See obs-track-patch/README.md.
+        /// </summary>
+        private static void ApplyTrackLimitPatch()
+        {
+            try
+            {
+                string appDir = AppDomain.CurrentDomain.BaseDirectory;
+                string obsDll = Path.Combine(appDir, "obs.dll");
+                string patchRoot = Path.Combine(appDir, "obs-track-patch");
+                if (!File.Exists(obsDll) || !Directory.Exists(patchRoot)) return;
+
+                static string Hash(string path) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+                string installed = Hash(obsDll);
+
+                foreach (string patchDir in Directory.GetDirectories(patchRoot))
+                {
+                    string patchedObsDll = Path.Combine(patchDir, "obs.dll");
+                    string stockHashFile = Path.Combine(patchDir, "stock-obs.sha256");
+                    if (!File.Exists(patchedObsDll) || !File.Exists(stockHashFile)) continue;
+
+                    if (installed != Hash(patchedObsDll))
+                    {
+                        if (!installed.Equals(File.ReadAllText(stockHashFile).Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+
+                        // obs.dll goes last: it is what marks the patch as applied, so a copy that
+                        // fails halfway is retried on the next start.
+                        var files = Directory.GetFiles(patchDir, "*.dll", SearchOption.AllDirectories)
+                            .OrderBy(f => f == patchedObsDll);
+                        foreach (string file in files)
+                            File.Copy(file, Path.Combine(appDir, Path.GetRelativePath(patchDir, file)), true);
+                        Log.Information($"Applied OBS audio track patch {Path.GetFileName(patchDir)}");
+                    }
+
+                    MaxAudioTracks = PatchedAudioTracks;
+                    AppState.Instance.MaxAudioTracks = PatchedAudioTracks;
+                    Log.Information($"OBS audio track limit: {PatchedAudioTracks}");
+                    return;
+                }
+                Log.Information("No audio track patch for this OBS build; limit stays at 6 tracks");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Could not apply the OBS audio track patch: {ex.Message}");
             }
         }
 

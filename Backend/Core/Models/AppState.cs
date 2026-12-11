@@ -20,6 +20,7 @@ namespace ScreenLoop.Backend.Core.Models
         private PreRecording? _preRecording = null;
         private Recording? _recording = null;
         private bool _hasLoadedObs = false;
+        private int _maxAudioTracks = 6;
         private List<Content> _content = [];
 
         private List<AudioDevice> _inputDevices = [];
@@ -121,6 +122,21 @@ namespace ScreenLoop.Backend.Core.Models
                 {
                     _recording = value;
                     SendToFrontend("State update: Recording");
+                }
+            }
+        }
+
+        /// <summary>Audio tracks OBS can record, the full mix included.</summary>
+        [JsonPropertyName("maxAudioTracks")]
+        public int MaxAudioTracks
+        {
+            get => _maxAudioTracks;
+            set
+            {
+                if (_maxAudioTracks != value)
+                {
+                    _maxAudioTracks = value;
+                    SendToFrontend("State update: MaxAudioTracks");
                 }
             }
         }

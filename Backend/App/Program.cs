@@ -171,7 +171,9 @@ namespace ScreenLoop.Backend.App
                     .RunAsync();
 
                 bool IsDebugMode = Debugger.IsAttached || args.Contains("--debug");
-                appUrl = IsDebugMode ? "http://127.0.0.1:2882" : $"{baseUrl}/index.html";
+                // The build id in the URL keeps the webview from reusing a cached index.html from an
+                // older build, which points at script files the new build no longer has.
+                appUrl = IsDebugMode ? "http://127.0.0.1:2882" : $"{baseUrl}/index.html?v={typeof(Program).Module.ModuleVersionId:N}";
 
                 if (IsDebugMode)
                 {

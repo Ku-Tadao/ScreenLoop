@@ -2,6 +2,7 @@ import { useState, useEffect, type SyntheticEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { TriangleAlert, X, CircleAlert } from 'lucide-react';
 import Button from '../Button';
+import DropdownSelect from '../DropdownSelect';
 import { Settings as SettingsType, AudioDevice, DeviceSetting } from '../../Models/types';
 import { useAppState } from '../../Context/AppStateContext';
 
@@ -22,7 +23,8 @@ export default function AudioDevicesSection({
   }>({ deviceId: null, deviceType: null, volume: null });
 
   useEffect(() => {
-    if (settings.audioOutputMode !== 'All') {
+    // GameOnly and GameAndDiscord are retired modes from older settings files.
+    if (settings.audioOutputMode !== 'All' && settings.audioOutputMode !== 'PerApp') {
       updateSettings({ audioOutputMode: 'All' });
     }
   }, [settings.audioOutputMode, updateSettings]);
@@ -33,13 +35,17 @@ export default function AudioDevicesSection({
     return devices.some((device) => device.id === deviceId);
   };
 
-  // Multi-track audio: first 5 selected sources get isolated tracks (Track 1 is Full Mix).
+  // Multi-track audio: Track 1 is the Full Mix, every other track can hold one source.
+  const maxIsolatedTracks = (appState.maxAudioTracks ?? 6) - 1;
   const selectedInputIds = settings.inputDevices.map((d) => d.id);
   const implicitOutputCount = 0;
-  const selectedOutputIds = settings.outputDevices.map((d) => d.id);
+  const perAppAudio = settings.audioOutputMode === 'PerApp';
+  // Output devices are not recorded in per-app mode, so they take no track.
+  const selectedOutputIds = perAppAudio ? [] : settings.outputDevices.map((d) => d.id);
+  // With separate tracks on, the last free track is shared by all remaining apps.
+  const appOwnTracks = Math.max(0, maxIsolatedTracks - selectedInputIds.length - 1);
   const combinedSelectedIds = [...selectedInputIds, ...selectedOutputIds];
   const totalSourceCount = combinedSelectedIds.length + implicitOutputCount;
-  const maxIsolatedTracks = 5;
   const hasOverTrackLimit =
     settings.enableSeparateAudioTracks && totalSourceCount > maxIsolatedTracks;
   const selectionSig = combinedSelectedIds.join(',');
@@ -344,17 +350,52 @@ export default function AudioDevicesSection({
           </div>
         </div>
 
-        {/* Speakers and system audio (Multiple Selection) */}
+        {/* App sound: everything on a device, or each app on its own */}
         <div className="form-control">
           <label className="label">
-            <span className="label-text text-base-content">Speakers and system audio</span>
+            <span className="label-text text-base-content">Sound from apps</span>
           </label>
-          <div className="bg-base-200 rounded-lg p-2 max-h-48 overflow-y-visible overflow-x-hidden border border-base-400 min-h-12.5">
-            {renderDeviceList('output')}
+          <div className="mb-2">
+            <DropdownSelect
+              ariaLabel="Sound from apps"
+              size="sm"
+              align="start"
+              items={[
+                { value: 'All', label: 'Everything playing on a device' },
+                { value: 'PerApp', label: 'Each app separately' },
+              ]}
+              value={perAppAudio ? 'PerApp' : 'All'}
+              onChange={(value) =>
+                updateSettings({ audioOutputMode: value === 'PerApp' ? 'PerApp' : 'All' })
+              }
+            />
           </div>
-          <div className="mt-2 text-xs text-base-content/60 leading-snug">
-            Records all sound playing through each selected output device.
-          </div>
+          {perAppAudio ? (
+            <div className="text-xs text-base-content/60 leading-snug flex flex-col gap-1">
+              <span>
+                Records every app that plays sound, found automatically. Windows system sounds and
+                apps without a window are not recorded.
+              </span>
+              {settings.enableSeparateAudioTracks && (
+                <span>
+                  {appOwnTracks > 0
+                    ? `The first ${appOwnTracks} ${appOwnTracks === 1 ? 'app' : 'apps'} to play sound ${appOwnTracks === 1 ? 'gets its' : 'each get their'} own track. Apps after that share one "Other apps" track.`
+                    : selectedInputIds.length >= maxIsolatedTracks
+                      ? `Your microphones use all ${maxIsolatedTracks} separate tracks, so apps are recorded in the Full Mix only.`
+                      : 'One track is left, so all apps share an "Other apps" track.'}
+                </span>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="bg-base-200 rounded-lg p-2 max-h-48 overflow-y-visible overflow-x-hidden border border-base-400 min-h-12.5">
+                {renderDeviceList('output')}
+              </div>
+              <div className="mt-2 text-xs text-base-content/60 leading-snug">
+                Records all sound playing through each selected output device.
+              </div>
+            </>
+          )}
         </div>
       </div>
 

@@ -187,7 +187,8 @@ namespace ScreenLoop.Backend.Services
 
                 Settings.Instance.RunOnStartup = StartupService.GetStartupStatus();
                 Settings.Instance.RecordingMode = RecordingMode.Buffer;
-                Settings.Instance.AudioOutputMode = AudioOutputMode.All;
+                if (Settings.Instance.AudioOutputMode != AudioOutputMode.PerApp)
+                    Settings.Instance.AudioOutputMode = AudioOutputMode.All;
                 Settings.Instance.InputNoiseSuppression = false;
                 Settings.Instance.ShowGameBackground = false;
                 Settings.Instance.EnableAi = false;
@@ -372,7 +373,8 @@ namespace ScreenLoop.Backend.Services
             }
 
             updatedSettings.RecordingMode = RecordingMode.Buffer;
-            updatedSettings.AudioOutputMode = AudioOutputMode.All;
+            if (updatedSettings.AudioOutputMode != AudioOutputMode.PerApp)
+                updatedSettings.AudioOutputMode = AudioOutputMode.All;
             updatedSettings.InputNoiseSuppression = false;
             updatedSettings.ShowGameBackground = false;
             updatedSettings.EnableAi = false;

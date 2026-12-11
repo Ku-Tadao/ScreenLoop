@@ -108,6 +108,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="obs-track-patch\**\*.dll;obs-track-patch\**\*.sha256">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
     <Content Include="wwwroot\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

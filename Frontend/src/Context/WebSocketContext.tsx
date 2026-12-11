@@ -54,7 +54,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           versionCheckHandled.current = true;
           const backendVersion = data.content?.version;
 
-          if (backendVersion && backendVersion !== __APP_VERSION__) {
+          // Reload at most once per backend version: if the reloaded page still does not match
+          // (a local build, a stale cache), reloading again would loop forever.
+          const alreadyReloaded = sessionStorage.getItem('versionReloadFor') === backendVersion;
+          if (backendVersion && backendVersion !== __APP_VERSION__ && !alreadyReloaded) {
+            sessionStorage.setItem('versionReloadFor', backendVersion);
             console.log(
               `Version mismatch: Backend ${backendVersion}, Frontend ${__APP_VERSION__}. Reloading...`,
             );

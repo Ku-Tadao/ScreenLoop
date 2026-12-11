@@ -4,7 +4,8 @@ export type RecordingMode = 'Session' | 'Buffer' | 'Hybrid';
 
 export type DisplayCaptureMethod = 'Auto' | 'DXGI' | 'WGC';
 
-export type AudioOutputMode = 'All' | 'GameOnly' | 'GameAndDiscord';
+// 'PerApp' records every app that plays sound as its own source, with no output device.
+export type AudioOutputMode = 'All' | 'GameOnly' | 'GameAndDiscord' | 'PerApp';
 
 export interface Content {
   type: ContentType;
@@ -34,6 +35,7 @@ export interface State {
   preRecording?: PreRecording;
   recording?: Recording;
   hasLoadedObs: boolean;
+  maxAudioTracks: number;
   content: Content[];
   inputDevices: AudioDevice[];
   outputDevices: AudioDevice[];
@@ -285,6 +287,7 @@ export const initialState: State = {
   gpuVendor: GpuVendor.Unknown,
   recording: undefined,
   hasLoadedObs: false,
+  maxAudioTracks: 6,
   content: [],
   inputDevices: [],
   outputDevices: [],
@@ -348,7 +351,7 @@ export const initialSettings: Settings = {
   showGameBackground: false,
   showAudioWaveformInTimeline: true,
   enableSeparateAudioTracks: false,
-  audioOutputMode: 'All',
+  audioOutputMode: 'PerApp',
   videoQualityPreset: 'high',
   clipQualityPreset: 'standard',
   removeOriginalAfterCompression: false,

@@ -73,7 +73,7 @@ namespace ScreenLoop.Backend.Core.Models
         private bool _showGameBackground = false;
         private bool _showAudioWaveformInTimeline = true;
         private bool _enableSeparateAudioTracks = false;
-        private AudioOutputMode _audioOutputMode = AudioOutputMode.All;
+        private AudioOutputMode _audioOutputMode = AudioOutputMode.PerApp;
         private bool _inputNoiseSuppression = false;
         private string _videoQualityPreset = "high";
         private string _clipQualityPreset = "standard";
@@ -1170,8 +1170,9 @@ namespace ScreenLoop.Backend.Core.Models
     public enum AudioOutputMode
     {
         All,
-        GameOnly,
-        GameAndDiscord
+        GameOnly,       // legacy, treated as All
+        GameAndDiscord, // legacy, treated as All
+        PerApp          // no output device: every app that plays audio is captured as its own source
     }
 
     public class Game
