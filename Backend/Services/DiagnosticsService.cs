@@ -483,6 +483,7 @@ namespace ScreenLoop.Backend.Services
             Log.Information($"Run on startup: {s.RunOnStartup}");
             Log.Information($"Run as administrator: {s.RunAsAdmin} (elevated: {ElevationService.IsElevated})");
             Log.Information($"Receive beta updates: {s.ReceiveBetaUpdates}");
+            Log.Information($"Auto-install updates: {s.AutoInstallUpdates}");
             Log.Information($"Remove original after compression: {s.RemoveOriginalAfterCompression}");
             Log.Information($"Discard sessions without bookmarks: {s.DiscardSessionsWithoutBookmarks}");
         }

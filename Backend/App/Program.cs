@@ -247,8 +247,8 @@ namespace ScreenLoop.Backend.App
                 Task.Run(MessageService.StartLegacyPortFallback);
                 Task.Run(StorageService.EnsureStorageBelowLimit);
 
-                // Check for updates
-                Task.Run(UpdateService.UpdateAppIfNecessary);
+                // Check for updates now and every hour
+                UpdateService.StartPeriodicChecks();
 
                 // Check if application was launched from startup
                 bool startMinimized = IsLaunchedFromStartup();

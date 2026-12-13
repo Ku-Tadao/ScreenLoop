@@ -738,6 +738,14 @@ namespace ScreenLoop.Backend.Services
                 _ = Task.Run(UpdateService.GetReleaseNotes);
             }
 
+            if (settings.AutoInstallUpdates != updatedSettings.AutoInstallUpdates)
+            {
+                Log.Information($"AutoInstallUpdates changed from '{settings.AutoInstallUpdates}' to '{updatedSettings.AutoInstallUpdates}'");
+                settings.AutoInstallUpdates = updatedSettings.AutoInstallUpdates;
+                hasChanges = true;
+                if (settings.AutoInstallUpdates) _ = Task.Run(UpdateService.UpdateAppIfNecessary);
+            }
+
             bool relaunchElevated = false;
             if (settings.RunAsAdmin != updatedSettings.RunAsAdmin)
             {

@@ -250,6 +250,7 @@ export interface Settings {
   runOnStartup: boolean;
   alwaysRecord: boolean;
   receiveBetaUpdates: boolean;
+  autoInstallUpdates: boolean;
   recordingMode: RecordingMode;
   replayBufferDuration: number; // in seconds
   replayBufferMaxSize: number; // in MB
@@ -331,6 +332,7 @@ export const initialSettings: Settings = {
   runOnStartup: false,
   alwaysRecord: false,
   receiveBetaUpdates: false,
+  autoInstallUpdates: false,
   recordingMode: 'Buffer',
   replayBufferDuration: 30,
   replayBufferMaxSize: 1000,

@@ -17,8 +17,23 @@ namespace ScreenLoop.Backend.App
         public static GithubSource BetaSource = new GithubSource("https://github.com/Ku-Tadao/ScreenLoop", null, true);
         public static UpdateManager UpdateManager { get; private set; } = new UpdateManager(Source);
 
+        private static readonly TimeSpan CheckInterval = TimeSpan.FromHours(1);
+        private static System.Threading.Timer? _checkTimer;
+        private static readonly SemaphoreSlim _checkLock = new(1, 1);
+
+        /// <summary>Checks for updates now and then every hour while the app runs.</summary>
+        public static void StartPeriodicChecks()
+        {
+            _checkTimer ??= new System.Threading.Timer(_ => _ = UpdateAppIfNecessary(), null, TimeSpan.Zero, CheckInterval);
+        }
+
+        /// <summary>
+        /// Checks for an update and downloads it. With auto-install on, a downloaded update is
+        /// installed right away unless ScreenLoop is busy; then the next hourly check tries again.
+        /// </summary>
         public static async Task<bool> UpdateAppIfNecessary()
         {
+            if (!await _checkLock.WaitAsync(0)) return false; // a check is already running
             try
             {
                 Core.Models.AppState.Instance.IsCheckingForUpdates = true;
@@ -57,6 +72,13 @@ namespace ScreenLoop.Backend.App
                 // Store the update info for later use
                 LatestUpdateInfo = newVersion;
 
+                // Already downloaded by an earlier check: don't download or announce it again.
+                if (newVersion.TargetFullRelease.Version.ToString() == _downloadedVersion)
+                {
+                    TryAutoInstall();
+                    return true;
+                }
+
                 // Fetch latest release notes immediately so the UI has fresh data while showing the update
                 _ = Task.Run(GetReleaseNotes);
 
@@ -88,6 +110,8 @@ namespace ScreenLoop.Backend.App
                     message = $"Update to version {targetVersion} is ready to install"
                 });
 
+                _downloadedVersion = targetVersion;
+                TryAutoInstall();
                 return true;
             }
             catch (Exception ex)
@@ -97,9 +121,36 @@ namespace ScreenLoop.Backend.App
                 Core.Models.AppState.Instance.IsCheckingForUpdates = false;
                 return false;
             }
+            finally
+            {
+                _checkLock.Release();
+            }
         }
 
-        public static void ApplyUpdate()
+        private static string? _downloadedVersion;
+
+        private static void TryAutoInstall()
+        {
+            if (!Core.Models.Settings.Instance.AutoInstallUpdates) return;
+
+            // A session recording or clip export would be cut off by the restart. The replay buffer
+            // is not waited for: it always runs, and its unsaved footage is lost on any restart.
+            bool recordingSession = Core.Models.AppState.Instance.Recording != null
+                && Core.Models.Settings.Instance.RecordingMode != Core.Models.RecordingMode.Buffer;
+            if (recordingSession || Media.ClipService.IsBusy)
+            {
+                Log.Information("Auto-install: ScreenLoop is busy; trying again at the next update check");
+                return;
+            }
+
+            Log.Information("Auto-install: installing the downloaded update");
+            // Comes back in the tray, like a start with Windows, instead of popping up mid-game.
+            ApplyUpdate(["--from-startup"]);
+        }
+
+        public static void ApplyUpdate() => ApplyUpdate([]);
+
+        private static void ApplyUpdate(string[] extraArgs)
         {
             Log.Information("Applying update");
             if (LatestUpdateInfo == null)
@@ -126,7 +177,7 @@ namespace ScreenLoop.Backend.App
             }
 
             Log.Information($"Restarting into update version {targetRelease.Version}");
-            UpdateManager.ApplyUpdatesAndRestart(targetRelease, Environment.GetCommandLineArgs().Skip(1).ToArray());
+            UpdateManager.ApplyUpdatesAndRestart(targetRelease, Environment.GetCommandLineArgs().Skip(1).Union(extraArgs).ToArray());
         }
 
         // Helper method to send progress updates to the frontend

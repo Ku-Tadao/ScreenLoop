@@ -50,6 +50,7 @@ namespace ScreenLoop.Backend.Core.Models
         private bool _runOnStartup = false;
         private bool _alwaysRecord = false;
         private bool _receiveBetaUpdates = false;
+        private bool _autoInstallUpdates = false;
         private RecordingMode _recordingMode = RecordingMode.Buffer;
         private int _replayBufferDuration = 30;
         private int _replayBufferMaxSize = 1000;
@@ -423,6 +424,13 @@ namespace ScreenLoop.Backend.Core.Models
                     _receiveBetaUpdates = value;
                 }
             }
+        }
+
+        [JsonPropertyName("autoInstallUpdates")]
+        public bool AutoInstallUpdates
+        {
+            get => _autoInstallUpdates;
+            set => _autoInstallUpdates = value;
         }
 
         [JsonPropertyName("recordingMode")]

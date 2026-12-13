@@ -58,6 +58,22 @@ export default function AdvancedSection({
                 </div>
               </div>
             </div>
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                name="autoInstallUpdates"
+                checked={settings.autoInstallUpdates}
+                onChange={(e) => updateSettings({ autoInstallUpdates: e.target.checked })}
+                className="checkbox checkbox-primary checkbox-sm mt-0.5"
+              />
+              <span className="flex flex-col cursor-pointer">
+                <span>Install updates automatically</span>
+                <span className="text-sm text-base-content/70">
+                  ScreenLoop checks for updates every hour. With this on, it installs them and
+                  restarts in the tray; footage in the replay buffer that was not saved is lost.
+                </span>
+              </span>
+            </label>
             <div className="flex items-center">
               <Button
                 variant="primary"

@@ -15,6 +15,7 @@ namespace ScreenLoop.Backend.Media
     {
         private static readonly object ProcessLock = new object();
         private static int ActiveClipJobCount;
+        public static bool IsBusy => Volatile.Read(ref ActiveClipJobCount) != 0;
         private static int? ActiveClipId;
         private static Process? ActiveFFmpegProcess;
         private static volatile bool ClipCancelled;
