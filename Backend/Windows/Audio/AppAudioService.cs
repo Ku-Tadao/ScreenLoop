@@ -47,7 +47,7 @@ namespace ScreenLoop.Backend.Windows.Audio
                 var procs = SnapshotProcesses();
                 var windows = SnapshotWindows();
                 var (capture, settled) = AppAudioResolver.Resolve(
-                    audioPids, procs, windows.Keys.ToHashSet(), capturedExes, Environment.ProcessId);
+                    audioPids, sessionPids.ToHashSet(), procs, windows.Keys.ToHashSet(), capturedExes, Environment.ProcessId);
 
                 _settledPids.UnionWith(settled);
                 foreach (int pid in audioPids.Where(p => !settled.Contains(p)))
