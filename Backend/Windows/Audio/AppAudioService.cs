@@ -7,8 +7,15 @@ using System.Text;
 
 namespace ScreenLoop.Backend.Windows.Audio
 {
-    /// <summary>An app to capture: its exe name, a display name, and the window string OBS matches it by.</summary>
-    internal record AudioApp(string Exe, string Name, string ObsWindow);
+    /// <summary>
+    /// An app to capture: its exe name, a display name, and the window string OBS matches it by.
+    /// Pid is set when it is captured by process instead: then Exe is that process's exe, and
+    /// Key ("app.exe>msedgewebview2.exe") stays the same when the app restarts.
+    /// </summary>
+    internal record AudioApp(string Exe, string Name, string ObsWindow, int? Pid = null)
+    {
+        public string Key { get; init; } = Exe;
+    }
 
     /// <summary>
     /// Finds the apps that have an audio session, for per-app audio capture. Which process
@@ -32,7 +39,7 @@ namespace ScreenLoop.Backend.Windows.Audio
         /// Cheap when nothing changed: the process and window scans only run for audio pids not seen before.
         /// Not thread-safe; the caller serialises calls.
         /// </summary>
-        public static List<AudioApp> FindNewApps(IEnumerable<string> capturedExes)
+        public static List<AudioApp> FindNewApps(IEnumerable<string> capturedExes, IEnumerable<(int Pid, string Exe)> capturedPids)
         {
             var result = new List<AudioApp>();
             try
@@ -47,7 +54,7 @@ namespace ScreenLoop.Backend.Windows.Audio
                 var procs = SnapshotProcesses();
                 var windows = SnapshotWindows();
                 var (capture, settled) = AppAudioResolver.Resolve(
-                    audioPids, sessionPids.ToHashSet(), procs, windows.Keys.ToHashSet(), capturedExes, Environment.ProcessId);
+                    audioPids, sessionPids.ToHashSet(), procs, windows.Keys.ToHashSet(), capturedExes, capturedPids, Environment.ProcessId);
 
                 _settledPids.UnionWith(settled);
                 foreach (int pid in audioPids.Where(p => !settled.Contains(p)))
@@ -60,11 +67,12 @@ namespace ScreenLoop.Backend.Windows.Audio
                     }
                 }
 
-                foreach (int pid in capture)
+                foreach (var (pid, namedBy) in capture)
                 {
-                    string exe = procs[pid].Exe;
-                    var (title, cls) = windows[pid];
-                    result.Add(new AudioApp(exe, GetDisplayName(pid, exe), $"{Encode(title)}:{Encode(cls)}:{Encode(exe)}"));
+                    string exe = procs[namedBy].Exe;
+                    var (title, cls) = windows[namedBy];
+                    var app = new AudioApp(exe, GetDisplayName(namedBy, exe), $"{Encode(title)}:{Encode(cls)}:{Encode(exe)}");
+                    result.Add(pid == namedBy ? app : app with { Exe = procs[pid].Exe, Pid = pid, Key = $"{exe}>{procs[pid].Exe}" });
                 }
             }
             catch (Exception ex)

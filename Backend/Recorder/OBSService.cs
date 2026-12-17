@@ -61,6 +61,7 @@ namespace ScreenLoop.Backend.Recorder
         private const string OtherAppsTrackName = "Other apps";
         private static readonly object _appAudioLock = new();
         private static readonly Dictionary<string, Source> _appSources = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, (int Pid, string Exe)> _appPids = new(StringComparer.OrdinalIgnoreCase); // sources captured by pid
         private static System.Threading.Timer? _appAudioTimer;
         private static bool _appAudioActive;
         private static bool _appAudioSeparateTracks;
@@ -884,12 +885,26 @@ namespace ScreenLoop.Backend.Recorder
             {
                 if (!_appAudioActive || _mainScene == null) return;
 
-                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys))
+                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys, _appPids.Values))
                 {
                     try
                     {
-                        var source = new Source("wasapi_process_output_capture", $"AppAudio_{app.Exe}");
-                        source.Update(s => s.Set("window", app.ObsWindow).Set("priority", 2L)); // 2 = match the window by exe name
+                        if (app.Pid is int pid)
+                        {
+                            _appPids[app.Key] = (pid, app.Exe);
+                            // The app restarted: point its source at the new process and keep its track.
+                            if (_appSources.TryGetValue(app.Key, out var existing))
+                            {
+                                existing.Update(s => s.Set("process_id", (long)pid));
+                                Log.Information($"Per-app audio: {app.Name} restarted, capturing its process {pid}");
+                                continue;
+                            }
+                        }
+
+                        var source = new Source("wasapi_process_output_capture", $"AppAudio_{app.Key}");
+                        // priority 2 = match the window by exe name. process_id (ScreenLoop's OBS build) captures
+                        // that process instead, for apps whose sound plays in a windowless process.
+                        source.Update(s => s.Set("window", app.ObsWindow).Set("priority", 2L).Set("process_id", (long)(app.Pid ?? 0)));
 
                         uint mixers = 1u << 0; // always part of the full mix
                         string track = "the full mix only";
@@ -920,7 +935,7 @@ namespace ScreenLoop.Backend.Recorder
 
                         source.AudioMixers = mixers;
                         _mainScene.AddSource(source);
-                        _appSources[app.Exe] = source;
+                        _appSources[app.Key] = source;
                         Log.Information($"Per-app audio: capturing {app.Name} ({app.Exe}) on {track}");
                     }
                     catch (Exception ex)
@@ -1311,6 +1326,7 @@ namespace ScreenLoop.Backend.Recorder
                 }
             }
             _appSources.Clear();
+            _appPids.Clear();
         }
 
         public static void DisposeDisplaySource()
