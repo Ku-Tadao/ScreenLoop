@@ -16,6 +16,7 @@ using ScreenLoop.Backend.Utils;
 using Serilog;
 using System.Diagnostics;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using static ScreenLoop.Backend.Utils.GeneralUtils;
 using static ScreenLoop.Backend.App.MessageService;
 using System.Net.Http.Json;
@@ -60,13 +61,24 @@ namespace ScreenLoop.Backend.Recorder
         private static int MaxAudioTracks = 6;
         private const string OtherAppsTrackName = "Other apps";
         private static readonly object _appAudioLock = new();
-        private static readonly Dictionary<string, Source> _appSources = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly Dictionary<string, (int Pid, string Exe)> _appPids = new(StringComparer.OrdinalIgnoreCase); // sources captured by pid
+        private static readonly Dictionary<string, AppCapture> _appSources = new(StringComparer.OrdinalIgnoreCase);
         private static System.Threading.Timer? _appAudioTimer;
         private static bool _appAudioActive;
         private static bool _appAudioSeparateTracks;
         private static int _nextAppTrack; // zero-based track index the next app gets
         private static List<string> _audioTrackNames = [];
+
+        /// <summary>
+        /// An app's place in the recording. It stays when the app closes, so the app gets its own
+        /// track back when it returns; Source is null in between.
+        /// </summary>
+        private sealed class AppCapture(AudioApp app, uint mixers)
+        {
+            public AudioApp App = app;
+            public readonly uint Mixers = mixers;
+            public Source? Source;
+            public SceneItem? Item;
+        }
 
         // OBS encoder resources
         private static VideoEncoder? _videoEncoder;
@@ -78,7 +90,7 @@ namespace ScreenLoop.Backend.Recorder
         private static uint _currentBaseHeight;
 
         // Replay buffer state
-        private static bool _replaySaved = false;
+        private static volatile bool _replaySaved = false; // set on an OBS thread
 
         // Signal connection for replay buffer saved event
         private static SignalConnection? _replaySavedConnection;
@@ -96,11 +108,54 @@ namespace ScreenLoop.Backend.Recorder
 
         public static async Task<bool> SaveReplayBuffer()
         {
+            // Saving restarts the buffer, so it must not overlap a stop (which releases the buffer)
+            // or another save (which would only hold the moment since the first one).
+            if (!await _stopRecordingSemaphore.WaitAsync(0))
+            {
+                Log.Warning("Cannot save replay buffer: a save, start or stop is already in progress");
+                return false;
+            }
+
+            string? savedPath;
+            var recording = AppState.Instance.Recording; // may be stopped before the metadata is written
+            try
+            {
+                savedPath = await SaveReplayBufferFile();
+                // Restart right away so the next save only holds new footage. Whatever plays between
+                // the save and this restart is lost, so don't wait for the thumbnail and waveform.
+                if (savedPath != null) await ResetReplayBuffer();
+            }
+            finally
+            {
+                _stopRecordingSemaphore.Release();
+            }
+            if (savedPath == null) return false;
+
+            string game = recording?.Game ?? "Unknown";
+
+            // Ensure file is fully written to disk/network before thumbnail generation
+            await EnsureFileReady(savedPath);
+
+            // Create metadata for the buffer recording
+            await ContentService.CreateMetadataFile(savedPath, Content.ContentType.Buffer, game, audioTrackNames: recording?.AudioTrackNames);
+            await ContentService.CreateThumbnail(savedPath, Content.ContentType.Buffer);
+            await ContentService.CreateWaveformFile(savedPath, Content.ContentType.Buffer);
+
+            // Reload content list to include the new buffer file
+            await SettingsService.LoadContentFromFolderIntoState(true);
+
+            Log.Information("Replay buffer save process completed successfully");
+            return true;
+        }
+
+        /// <summary>Writes the buffer to a file and returns its path, or null when that failed.</summary>
+        private static async Task<string?> SaveReplayBufferFile()
+        {
             // Check if replay buffer is active before trying to save
             if (_bufferOutput == null || !_bufferOutput.IsActive)
             {
                 Log.Warning("Cannot save replay buffer: buffer is not active");
-                return false;
+                return null;
             }
 
             Log.Information("Attempting to save replay buffer...");
@@ -113,7 +168,7 @@ namespace ScreenLoop.Backend.Recorder
             catch (Exception ex)
             {
                 Log.Warning($"Failed to save replay buffer: {ex.Message}");
-                return false;
+                return null;
             }
 
             // Wait for the save callback to complete (up to 5 seconds)
@@ -128,7 +183,7 @@ namespace ScreenLoop.Backend.Recorder
             if (!_replaySaved)
             {
                 Log.Warning("Replay buffer may not have saved correctly");
-                return false;
+                return null;
             }
 
             string? savedPath = _bufferOutput.GetLastReplayPath();
@@ -144,33 +199,12 @@ namespace ScreenLoop.Backend.Recorder
             if (string.IsNullOrEmpty(savedPath))
             {
                 Log.Error("Replay buffer path is null or empty");
-                return false;
+                return null;
             }
 
             savedPath = PathUtils.Normalize(savedPath);
             Log.Information($"Replay buffer saved to: {savedPath}");
-            string game = AppState.Instance.Recording?.Game ?? "Unknown";
-
-            // Ensure file is fully written to disk/network before thumbnail generation
-            await EnsureFileReady(savedPath);
-
-            // Create metadata for the buffer recording
-            await ContentService.CreateMetadataFile(savedPath, Content.ContentType.Buffer, game, audioTrackNames: AppState.Instance.Recording?.AudioTrackNames);
-            await ContentService.CreateThumbnail(savedPath, Content.ContentType.Buffer);
-            await ContentService.CreateWaveformFile(savedPath, Content.ContentType.Buffer);
-
-            // Reload content list to include the new buffer file
-            await SettingsService.LoadContentFromFolderIntoState(true);
-
-            Log.Information("Replay buffer save process completed successfully");
-
-            // Restart replay buffer so subsequent saves only include new footage
-            await ResetReplayBuffer();
-
-            // Reset the flag
-            _replaySaved = false;
-
-            return true;
+            return savedPath;
         }
 
         /// <summary>
@@ -199,6 +233,7 @@ namespace ScreenLoop.Backend.Recorder
             {
                 string error = _bufferOutput.LastError ?? "Unknown error";
                 Log.Error($"Failed to restart replay buffer after reset: {error}");
+                _ = ShowModal("Replay buffer failed", "The replay buffer could not be restarted after saving. Stop and start recording to use it again.", "error");
             }
             else
             {
@@ -212,11 +247,13 @@ namespace ScreenLoop.Backend.Recorder
         /// </summary>
         private static async Task ProcessLogQueueAsync()
         {
+            var repeats = new LogRepeatFilter();
             await foreach (var (level, formattedMessage) in _logChannel.Reader.ReadAllAsync())
             {
                 try
                 {
-                    Log.Information($"{(ObsLogLevel)level}: {formattedMessage}");
+                    if (repeats.Filter(formattedMessage, DateTime.UtcNow) is string line)
+                        Log.Information($"{(ObsLogLevel)level}: {line}");
                 }
                 catch (Exception e)
                 {
@@ -319,7 +356,11 @@ namespace ScreenLoop.Backend.Recorder
                 if (Settings.Instance.AlwaysRecord)
                 {
                     Log.Information("Always Record is enabled; starting replay buffer automatically.");
-                    _ = Task.Run(() => StartRecording());
+                    _ = Task.Run(async () =>
+                    {
+                        await Program.FoldersReady;
+                        if (Settings.Instance.AlwaysRecord) StartRecording();
+                    });
                 }
             }
             catch (Exception ex)
@@ -389,18 +430,10 @@ namespace ScreenLoop.Backend.Recorder
                 }
             }
 
-            // The signal handler belongs to the output, so disconnect before releasing it.
-            _replaySavedConnection?.Dispose();
-            _replaySavedConnection = null;
-            _bufferOutput?.Dispose();
-            _output?.Dispose();
             DisposeOutput();
 
             DisposeSources();
 
-            _videoEncoder?.Dispose();
-            foreach (var encoder in _audioEncoders)
-                encoder.Dispose();
             DisposeEncoders();
 
             // Released sources are destroyed on libobs' destruction thread. Let that finish
@@ -468,10 +501,33 @@ namespace ScreenLoop.Backend.Recorder
 
         public static bool StartRecording(string name = "Manual Recording", string exePath = "Unknown", int? pid = null)
         {
-            // Wait for pending StopRecording to complete before starting. Prevents race conditions where a new recording starts before cleanup finishes
+            // Held for the whole start: a second start, a stop or a save must not see half-created outputs.
             _stopRecordingSemaphore.Wait();
-            _stopRecordingSemaphore.Release();
+            try
+            {
+                return StartRecordingLocked(name, exePath, pid);
+            }
+            catch (Exception ex)
+            {
+                // Callers run this in the background, where an exception would vanish and leave the scene capturing.
+                Log.Error(ex, "Failed to start recording");
+                _ = ex is DirectoryNotFoundException
+                    ? ShowModal("Recordings folder unavailable", StorageService.FolderUnavailableMessage, "error")
+                    : ShowModal("Recording failed", "Failed to start recording. Check the log for more details.", "error");
+                AppState.Instance.PreRecording = null;
+                DisposeOutput();
+                DisposeSources();
+                DisposeEncoders();
+                return false;
+            }
+            finally
+            {
+                _stopRecordingSemaphore.Release();
+            }
+        }
 
+        private static bool StartRecordingLocked(string name, string exePath, int? pid)
+        {
             if (!IsOBSInstalled())
             {
                 Log.Information("OBS is not installed. Skipping recording.");
@@ -510,7 +566,6 @@ namespace ScreenLoop.Backend.Recorder
 
             Log.Information("Recording started - using display capture");
             AddMonitorCapture();
-            _displayItem?.SetBounds(ObsBoundsType.ScaleInner, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
 
             // Set scene as program output
             Obs.SetOutputSource(_mainScene);
@@ -885,26 +940,22 @@ namespace ScreenLoop.Backend.Recorder
             {
                 if (!_appAudioActive || _mainScene == null) return;
 
-                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys, _appPids.Values))
+                RefreshAppSources();
+
+                var livePids = _appSources.Values.Where(c => c.Source != null && c.App.Pid != null).Select(c => (c.App.Pid!.Value, c.App.Exe)).ToList();
+                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys, livePids))
                 {
                     try
                     {
-                        if (app.Pid is int pid)
+                        // An app captured by pid restarted: capture its new process and keep its track.
+                        if (_appSources.TryGetValue(app.Key, out var existing))
                         {
-                            _appPids[app.Key] = (pid, app.Exe);
-                            // The app restarted: point its source at the new process and keep its track.
-                            if (_appSources.TryGetValue(app.Key, out var existing))
-                            {
-                                existing.Update(s => s.Set("process_id", (long)pid));
-                                Log.Information($"Per-app audio: {app.Name} restarted, capturing its process {pid}");
-                                continue;
-                            }
+                            existing.App = app;
+                            if (existing.Source == null) StartAppSource(existing);
+                            else SetAppTarget(existing.Source, app);
+                            Log.Information($"Per-app audio: {app.Name} restarted, capturing its process {app.Pid}");
+                            continue;
                         }
-
-                        var source = new Source("wasapi_process_output_capture", $"AppAudio_{app.Key}");
-                        // priority 2 = match the window by exe name. process_id (ScreenLoop's OBS build) captures
-                        // that process instead, for apps whose sound plays in a windowless process.
-                        source.Update(s => s.Set("window", app.ObsWindow).Set("priority", 2L).Set("process_id", (long)(app.Pid ?? 0)));
 
                         uint mixers = 1u << 0; // always part of the full mix
                         string track = "the full mix only";
@@ -933,9 +984,9 @@ namespace ScreenLoop.Backend.Recorder
                             Log.Warning($"Per-app audio: no track left for {app.Name}; it is in the full mix only.");
                         }
 
-                        source.AudioMixers = mixers;
-                        _mainScene.AddSource(source);
-                        _appSources[app.Key] = source;
+                        var capture = new AppCapture(app, mixers);
+                        _appSources[app.Key] = capture;
+                        StartAppSource(capture);
                         Log.Information($"Per-app audio: capturing {app.Name} ({app.Exe}) on {track}");
                     }
                     catch (Exception ex)
@@ -949,6 +1000,120 @@ namespace ScreenLoop.Backend.Recorder
                 Monitor.Exit(_appAudioLock);
             }
         }
+
+        /// <summary>
+        /// Removes the source of an app that closed and adds it again when the app is back. Left alone,
+        /// OBS looks for the lost app every 3 seconds, and logs it twice, for as long as the recording runs.
+        /// </summary>
+        private static void RefreshAppSources()
+        {
+            Dictionary<string, string>? windows = null; // scanned only when some app is not being captured
+            foreach (var capture in _appSources.Values)
+            {
+                var app = capture.App;
+                try
+                {
+                    bool running = capture.Source != null;
+                    bool hooked = capture.Source != null && IsHooked(capture.Source);
+                    bool? pidAlive = app.Pid is int pid ? running && AppAudioService.IsRunning(pid) : null;
+                    string? window = null;
+                    if (pidAlive == null && !hooked)
+                        (windows ??= AppAudioService.GetWindowsByExe()).TryGetValue(app.Exe, out window);
+
+                    if (!AppAudioResolver.ShouldCapture(running, pidAlive, hooked, window != null))
+                    {
+                        if (!running) continue;
+                        StopAppSource(capture);
+                        Log.Information($"Per-app audio: {app.Name} closed, its track waits for it");
+                    }
+                    else if (window != null && (!running || window != app.ObsWindow))
+                    {
+                        // Use the window it has now: for some window classes OBS also needs the title to match.
+                        capture.App = app with { ObsWindow = window };
+                        if (running)
+                        {
+                            SetAppTarget(capture.Source!, capture.App);
+                            continue;
+                        }
+                        StartAppSource(capture);
+                        Log.Information($"Per-app audio: {app.Name} is back, capturing it on its own track again");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Per-app audio: failed to update {app.Name}: {ex.Message}");
+                }
+            }
+        }
+
+        private static void StartAppSource(AppCapture capture)
+        {
+            // OBS starts capturing as it creates the source. Without a target it fails, and only
+            // tries again after 3 seconds: the app's first sounds would be missing.
+            using var target = AppTarget(new ObsKit.NET.Core.Settings(), capture.App);
+            var source = new Source(ApplicationAudioCapture.SourceTypeId, $"AppAudio_{capture.App.Key}", target);
+            capture.Source = source;
+            source.AudioMixers = capture.Mixers;
+            capture.Item = _mainScene!.AddSource(source);
+        }
+
+        private static void StopAppSource(AppCapture capture)
+        {
+            var (item, source) = (capture.Item, capture.Source);
+            capture.Item = null;
+            capture.Source = null;
+            item?.Remove();
+            item?.Dispose();
+            source?.Dispose();
+        }
+
+        // priority 2 = match the window by exe name. process_id (ScreenLoop's OBS build) captures
+        // that process instead, for apps whose sound plays in a windowless process.
+        private static ObsKit.NET.Core.Settings AppTarget(ObsKit.NET.Core.Settings settings, AudioApp app) =>
+            settings.Set("window", app.ObsWindow).Set("priority", 2L).Set("process_id", (long)(app.Pid ?? 0));
+
+        private static void SetAppTarget(Source source, AudioApp app) => source.Update(s => AppTarget(s, app));
+
+        /// <summary>
+        /// Whether OBS is capturing the app right now. ApplicationAudioCapture follows this through
+        /// signals, but it cannot be created with a target; other sources can miss the first signal.
+        /// </summary>
+        private static bool IsHooked(Source source)
+        {
+            var data = new ObsCalldata();
+            try
+            {
+                return proc_handler_call(obs_source_get_proc_handler(source.NativeHandle), "get_hooked", ref data)
+                    && calldata_get_data(ref data, "hooked", out byte hooked, 1) && hooked != 0;
+            }
+            finally
+            {
+                bfree(data.Stack);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ObsCalldata // calldata_t in obs
+        {
+            public nint Stack;
+            public nuint Size;
+            public nuint Capacity;
+            public byte Fixed;
+        }
+
+        [DllImport("obs")]
+        private static extern nint obs_source_get_proc_handler(nint source);
+
+        [DllImport("obs")]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool proc_handler_call(nint handler, [MarshalAs(UnmanagedType.LPStr)] string name, ref ObsCalldata data);
+
+        [DllImport("obs")]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool calldata_get_data(ref ObsCalldata data, [MarshalAs(UnmanagedType.LPStr)] string name, out byte value, nuint size);
+
+        [DllImport("obs")]
+        private static extern void bfree(nint memory);
 
         public static void AddMonitorCapture()
         {
@@ -990,6 +1155,8 @@ namespace ScreenLoop.Backend.Recorder
 
             // Add to scene (display is behind game capture in layer order)
             _displayItem = _mainScene.AddSource(_displaySource);
+            // Here, not at recording start: a display picked mid-recording can have another resolution.
+            _displayItem?.SetBounds(ObsBoundsType.ScaleInner, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
 
             Log.Information($"Display capture added for monitor {monitorIndex} using {Settings.Instance.DisplayCaptureMethod} method");
         }
@@ -1014,8 +1181,9 @@ namespace ScreenLoop.Backend.Recorder
 
                 RecordingPreviewService.OnRecordingStopped();
 
-                bool isReplayBufferMode = Settings.Instance.RecordingMode == RecordingMode.Buffer;
-                bool isHybridMode = Settings.Instance.RecordingMode == RecordingMode.Hybrid;
+                // What is running, not the current setting: the mode can be changed during a recording.
+                bool isReplayBufferMode = _bufferOutput != null && _output == null;
+                bool isHybridMode = _bufferOutput != null && _output != null;
 
                 if (isReplayBufferMode && _bufferOutput != null)
                 {
@@ -1318,7 +1486,7 @@ namespace ScreenLoop.Backend.Recorder
             {
                 try
                 {
-                    appSource.Dispose();
+                    appSource.Source?.Dispose();
                 }
                 catch (Exception ex)
                 {
@@ -1326,7 +1494,6 @@ namespace ScreenLoop.Backend.Recorder
                 }
             }
             _appSources.Clear();
-            _appPids.Clear();
         }
 
         public static void DisposeDisplaySource()
@@ -1361,22 +1528,29 @@ namespace ScreenLoop.Backend.Recorder
         }
 
         /// <summary>
-        /// Clears encoder references. Encoders are auto-disposed by OBSKit.NET when outputs stop.
+        /// Releases the encoders. ObsKit.NET does not (Obs.AutoDispose is off); dropping the references
+        /// kept the hardware encoder session open until a garbage collection happened to run.
         /// </summary>
         public static void DisposeEncoders()
         {
+            _videoEncoder?.Dispose();
             _videoEncoder = null;
+            foreach (var encoder in _audioEncoders)
+                encoder.Dispose();
             _audioEncoders.Clear();
         }
 
         /// <summary>
-        /// Clears output references and signal connections. Outputs are auto-disposed by OBSKit.NET when Stop() is called.
+        /// Releases the outputs and signal connections.
         /// </summary>
         public static void DisposeOutput()
         {
+            // The signal handler belongs to the output, so disconnect before releasing it.
             _replaySavedConnection?.Dispose();
             _replaySavedConnection = null;
+            _output?.Dispose();
             _output = null;
+            _bufferOutput?.Dispose();
             _bufferOutput = null;
         }
 

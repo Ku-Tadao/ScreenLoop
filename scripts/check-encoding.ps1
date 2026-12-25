@@ -3,10 +3,11 @@ $ErrorActionPreference = 'Stop'
 $checkDir = Join-Path ([IO.Path]::GetTempPath()) ('screenloop-encoding-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $checkDir | Out-Null
 $sourcePath = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot '../Backend/Media/EncodingArgs.cs'))
+$readerPath = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot '../Backend/Media/Mp4BoxReader.cs'))
 @"
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
-  <ItemGroup><Compile Include="$sourcePath" Link="EncodingArgs.cs" /></ItemGroup>
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <ItemGroup><Compile Include="$sourcePath" Link="EncodingArgs.cs" /><Compile Include="$readerPath" Link="Mp4BoxReader.cs" /></ItemGroup>
 </Project>
 "@ | Set-Content (Join-Path $checkDir 'Check.csproj')
 @'
@@ -50,6 +51,30 @@ foreach (var vendor in Enum.GetValues<GpuVendor>()) {
     var arguments = EncodingArgs.GetVideoCodecArgs(settings, vendor);
     if (arguments.Contains("svt-")) throw new Exception(arguments);
 }
+var titles = EncodingArgs.GetTrackTitleArgs(["Mic", "a \"b\\\" c\\d\\"]);
+if (titles != "-metadata:s:a:0 title=\"Mic\" -metadata:s:a:1 title=\"a \\\"b\\\\\\\" c\\d\\\\\" ")
+    throw new Exception($"A track name must not be able to leave its quotes: {titles}");
+if (EncodingArgs.GetConcatLine(@"E:\Assassin's Creed\1.mp4") != @"file 'E:\Assassin'\''s Creed\1.mp4'")
+    throw new Exception("A concat path must escape the quote and nothing else.");
+
+// The duration in an MP4 header: 32-bit, 64-bit, unknown, and fragmented (not in the header).
+static byte[] Num(ulong value, int size) => Enumerable.Range(0, size).Select(i => (byte)(value >> (8 * (size - 1 - i)))).ToArray();
+static byte[] Box(string type, params byte[][] parts) {
+    var payload = parts.SelectMany(p => p).ToArray();
+    return [.. Num((ulong)payload.Length + 8, 4), .. System.Text.Encoding.ASCII.GetBytes(type), .. payload];
+}
+static byte[] Mvhd(int version, ulong duration) {
+    int size = version == 1 ? 8 : 4;
+    return Box("mvhd", [(byte)version, 0, 0, 0], new byte[size * 2], Num(1000, 4), Num(duration, size), new byte[80]);
+}
+foreach (var (moov, seconds) in new[] {
+    (Box("moov", Mvhd(0, 90500)), 90.5), (Box("moov", Mvhd(1, 5_000_000_000)), 5_000_000d),
+    (Box("moov", Mvhd(0, uint.MaxValue)), 0), (Box("moov", Mvhd(0, 90500), Box("mvex")), 0) }) {
+    var path = Path.Combine(AppContext.BaseDirectory, "check.mp4");
+    File.WriteAllBytes(path, [.. Box("ftyp", new byte[8]), .. moov]);
+    var actual = (await Mp4BoxReader.ReadInfoAsync(path))?.Duration.TotalSeconds;
+    if (actual != seconds) throw new Exception($"Expected a duration of {seconds}; got {actual}");
+}
 Console.WriteLine("Encoding regressions passed (CPU, NVIDIA, AMD, Intel, and unknown-hardware fallback).");
 
 namespace ScreenLoop.Backend.Core.Models {
@@ -63,6 +88,9 @@ namespace ScreenLoop.Backend.Core.Models {
         public string ClipAudioCodec { get; set; } = "aac";
         public string ClipAudioQuality { get; set; } = "128k";
     }
+}
+namespace Serilog {
+    public static class Log { public static void Warning(string message) => Console.WriteLine(message); }
 }
 namespace ScreenLoop.Backend.Utils {
     public static class GeneralUtils {

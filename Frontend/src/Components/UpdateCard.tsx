@@ -1,7 +1,5 @@
 import { useUpdate } from '../Context/UpdateContext';
-import { Download, Check, TriangleAlert } from 'lucide-react';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
-import { GithubIcon } from './icons/BrandIcons';
 import Button from './Button';
 
 export default function UpdateCard() {
@@ -9,68 +7,46 @@ export default function UpdateCard() {
 
   if (!updateInfo) return null;
 
-  const getStatusIcon = () => {
-    switch (updateInfo.status) {
-      case 'downloading':
-        return <span className="loading loading-spinner loading-md text-primary w-8 h-8"></span>;
-      case 'downloaded':
-      case 'ready':
-        return <Check className="text-success" size={20} />;
-      case 'error':
-        return <TriangleAlert className="text-error" size={20} />;
-      default:
-        return <span className="loading loading-spinner loading-md text-primary"></span>;
-    }
-  };
+  const { status, version, progress } = updateInfo;
 
-  const handleInstallClick = () => {
-    // Send a message to the backend to restart the application and install the update
-    sendMessageToBackend('ApplyUpdate');
-    clearUpdateInfo();
-  };
-
-  // Compact version for the sidebar
   return (
-    <div className="w-full px-2 py-1">
-      <div className="bg-base-300 border border-base-400 border-opacity-75 shadow-lg rounded-lg p-2">
-        {/* Header with status and version */}
-        <div className="flex items-center justify-between mb-2 p-1">
-          <div className="flex items-center gap-2">
-            <div className="flex items-center justify-center w-8 h-8 rounded-full">
-              {getStatusIcon()}
-            </div>
-            <div>
-              <h3 className="text-sm font-bold text-white">
-                {updateInfo.status === 'downloading' ? 'Update in Progress' : 'Update Available'}
-              </h3>
-              <p className="text-xs text-gray-400">Version {updateInfo.version}</p>
-            </div>
+    <div className="sidebar-card">
+      <h3 className="text-sm font-medium">
+        {status === 'downloading'
+          ? 'Downloading update'
+          : status === 'error'
+            ? 'Update failed'
+            : 'Update ready'}
+      </h3>
+      <p className="mt-0.5 truncate text-xs text-screen-muted">Version {version}</p>
+      {status === 'downloading' ? (
+        <div className="mt-2 flex items-center gap-2">
+          <div className="storage-bar flex-1">
+            <div style={{ width: `${progress}%` }} />
           </div>
+          <span className="text-xs tabular-nums text-screen-muted">{progress}%</span>
         </div>
-
-        {/* Action Buttons */}
-        <div className="flex flex-col gap-2">
+      ) : (
+        progress === 100 && (
           <Button
-            variant="primary"
             size="sm"
-            className="no-animation"
-            disabled={updateInfo.progress !== 100}
-            onClick={handleInstallClick}
+            className="mt-3 h-8 w-full"
+            onClick={() => {
+              sendMessageToBackend('ApplyUpdate');
+              clearUpdateInfo();
+            }}
           >
-            <Download size={14} />
-            Install Now
+            Restart and install
           </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            className="no-animation"
-            onClick={() => openReleaseNotesModal(__APP_VERSION__)}
-          >
-            <GithubIcon size={14} />
-            Release Notes
-          </Button>
-        </div>
-      </div>
+        )
+      )}
+      <button
+        type="button"
+        className="mt-2 text-xs text-primary hover:underline"
+        onClick={() => openReleaseNotesModal(__APP_VERSION__)}
+      >
+        Release notes
+      </button>
     </div>
   );
 }

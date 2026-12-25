@@ -21,6 +21,8 @@ interface DropdownSelectProps {
   ariaLabel?: string;
 }
 
+const MENU_MAX_HEIGHT = 260;
+
 export default function DropdownSelect({
   items,
   value,
@@ -29,47 +31,52 @@ export default function DropdownSelect({
   buttonClassName,
   menuClassName,
   // ✅ use important prefix BEFORE the utility (`!text-primary`)
-  itemClassName = 'justify-start text-sm font-medium hover:bg-white/5 rounded-md transition-all duration-200 hover:pl-3.5',
+  itemClassName = 'justify-start text-left text-sm font-medium hover:bg-white/5 focus:bg-white/10 rounded-md transition-colors duration-150',
   disabled = false,
   align = 'end',
   size = 'md',
   ariaLabel,
 }: DropdownSelectProps) {
-  const selected = items.find((i) => i.value === value);
+  // A saved value can be missing from the list (edited settings file, unplugged device).
+  // Show it rather than the placeholder, which would look like nothing is set.
+  const options =
+    value && !items.some((item) => item.value === value)
+      ? [{ value, label: value }, ...items]
+      : items;
+  const selectedIndex = options.findIndex((item) => item.value === value);
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const typedRef = useRef({ text: '', at: 0 });
   const menuId = useId();
   const [openDirection, setOpenDirection] = useState<'down' | 'up'>('down');
-  const [menuMaxHeight, setMenuMaxHeight] = useState<number | undefined>();
+  const [menuMaxHeight, setMenuMaxHeight] = useState(MENU_MAX_HEIGHT);
 
+  const optionCount = options.length;
   const computeMenuFit = React.useCallback(() => {
     const btn = buttonRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const margin = 8;
-    const viewportH = window.innerHeight;
-    const spaceBelow = Math.max(0, viewportH - rect.bottom - margin);
-    const spaceAbove = Math.max(0, rect.top - margin);
-    let dir: 'down' | 'up' = 'down';
-    let available = spaceBelow;
-    if (spaceBelow < 140 && spaceAbove > spaceBelow) {
-      dir = 'up';
-      available = spaceAbove;
-    }
-    setOpenDirection(dir);
-    setMenuMaxHeight(Math.min(260, Math.max(120, Math.floor(available - 8))));
-  }, []);
+    const margin = 16;
+    const spaceBelow = window.innerHeight - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    // Rows are about 36px high. Only the choice of side depends on this estimate.
+    const wanted = Math.min(MENU_MAX_HEIGHT, optionCount * 36 + 18);
+    const up = spaceBelow < wanted && spaceAbove > spaceBelow;
+    setOpenDirection(up ? 'up' : 'down');
+    setMenuMaxHeight(
+      Math.min(MENU_MAX_HEIGHT, Math.max(120, Math.floor(up ? spaceAbove : spaceBelow))),
+    );
+  }, [optionCount]);
 
   React.useEffect(() => {
     if (!isOpen) return;
-    const handler = () => computeMenuFit();
-    window.addEventListener('resize', handler);
-    window.addEventListener('scroll', handler, true);
+    window.addEventListener('resize', computeMenuFit);
+    window.addEventListener('scroll', computeMenuFit, true);
     return () => {
-      window.removeEventListener('resize', handler);
-      window.removeEventListener('scroll', handler, true);
+      window.removeEventListener('resize', computeMenuFit);
+      window.removeEventListener('scroll', computeMenuFit, true);
     };
   }, [isOpen, computeMenuFit]);
 
@@ -81,132 +88,140 @@ export default function DropdownSelect({
     function onDocMouseDown(e: MouseEvent) {
       if (!containerRef.current?.contains(e.target as Node)) setIsOpen(false);
     }
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape' && isOpen) {
-        setIsOpen(false);
-        buttonRef.current?.focus();
-      }
-    }
     document.addEventListener('mousedown', onDocMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onDocMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
+    return () => document.removeEventListener('mousedown', onDocMouseDown);
   }, [isOpen]);
 
-  const openAndFocus = (index: number) => {
+  const open = () => {
     computeMenuFit();
     setIsOpen(true);
-    requestAnimationFrame(() => optionRefs.current[index]?.focus());
+  };
+
+  const close = () => {
+    buttonRef.current?.focus();
+    setIsOpen(false);
+  };
+
+  const onMenuKeyDown = (event: React.KeyboardEvent) => {
+    const focused = optionRefs.current.findIndex((option) => option === document.activeElement);
+    let next = -1;
+    if (event.key === 'Escape') {
+      close();
+    } else if (event.key === 'ArrowDown') {
+      next = (focused + 1) % optionCount;
+    } else if (event.key === 'ArrowUp') {
+      next = (Math.max(focused, 0) - 1 + optionCount) % optionCount;
+    } else if (event.key === 'Home') {
+      next = 0;
+    } else if (event.key === 'End') {
+      next = optionCount - 1;
+    } else if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.altKey) {
+      const typed = typedRef.current;
+      typed.text = (event.timeStamp - typed.at < 600 ? typed.text : '') + event.key.toLowerCase();
+      typed.at = event.timeStamp;
+      // A new letter searches after the focused option, so repeating it steps through matches.
+      const start = Math.max(focused, 0) + (typed.text.length === 1 ? 1 : 0);
+      for (let i = 0; i < optionCount && next < 0; i++) {
+        const index = (start + i) % optionCount;
+        if (optionRefs.current[index]?.textContent?.toLowerCase().startsWith(typed.text))
+          next = index;
+      }
+    } else {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    if (next >= 0) optionRefs.current[next]?.focus();
   };
 
   const sizeBtn = size === 'sm' ? 'btn-sm' : size === 'lg' ? 'btn-lg' : '';
   const computedMenuClassName =
     menuClassName ??
-    `dropdown-content menu menu-md bg-base-300 border border-base-400 rounded-box z-[999] w-full p-2 ${openDirection === 'up' ? 'mb-1' : 'mt-1'} shadow flex-nowrap`;
+    `dropdown-content menu menu-md bg-base-300 border border-base-400 rounded-box z-[999] w-full p-2 ${openDirection === 'up' ? 'mb-1' : 'mt-1'} shadow flex-nowrap outline-none`;
 
   return (
     <div
       ref={containerRef}
       className={`dropdown w-full ${align === 'end' ? 'dropdown-end' : ''} ${openDirection === 'up' ? 'dropdown-top' : ''} ${isOpen ? 'dropdown-open' : ''}`}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setIsOpen(false);
+      }}
     >
       {/* Trigger */}
       <button
         ref={buttonRef}
         type="button"
-        aria-controls={menuId}
+        // As a combobox its text is announced as the value next to ariaLabel.
+        role="combobox"
+        aria-controls={isOpen ? menuId : undefined}
         aria-expanded={isOpen}
         aria-haspopup="listbox"
         aria-label={ariaLabel}
         disabled={disabled}
         className={buttonClassName ?? `btn border-base-400 w-full justify-between ${sizeBtn}`}
-        onClick={() => {
-          if (disabled) return;
-          if (!isOpen) {
-            computeMenuFit();
-            setIsOpen(true);
-          } else {
-            setIsOpen(false);
-          }
-        }}
+        onClick={() => (isOpen ? setIsOpen(false) : open())}
         onKeyDown={(event) => {
-          if (disabled) return;
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
             event.preventDefault();
-            const selectedIndex = Math.max(
-              0,
-              items.findIndex((item) => item.value === value),
-            );
-            openAndFocus(event.key === 'ArrowUp' ? Math.max(items.length - 1, 0) : selectedIndex);
+            open();
+          } else if (event.key === 'Escape' && isOpen) {
+            event.stopPropagation();
+            setIsOpen(false);
           }
         }}
       >
         <span className="flex-1 text-left truncate text-base-content font-medium">
-          {selected ? selected.label : placeholder}
+          {options[selectedIndex]?.label ?? placeholder}
         </span>
         <motion.span
           aria-hidden
           className="ml-2 inline-flex items-center"
           animate={{ rotate: isOpen ? 180 : 0 }}
-          transition={{ type: 'spring', stiffness: 300, damping: 20 }}
+          transition={{ duration: 0.15 }}
         >
-          <ChevronDown size={20} />
+          <ChevronDown size={18} />
         </motion.span>
       </button>
 
       {/* Menu (DaisyUI v5 structure) */}
-      <ul
-        id={menuId}
-        role="listbox"
-        aria-hidden={!isOpen}
-        // The menu stays mounted while closed, so without this every option button
-        // remains in the tab order (and focusable content inside aria-hidden is invalid).
-        inert={!isOpen}
-        className={computedMenuClassName}
-        style={menuMaxHeight ? { maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' } : undefined}
-      >
-        {items.map((item) => {
-          const isActive = item.value === value;
-          return (
-            <li key={item.value} className="w-full">
-              <button
-                ref={(element) => {
-                  optionRefs.current[items.indexOf(item)] = element;
-                }}
-                type="button"
-                role="option"
-                aria-selected={isActive}
-                className={`${itemClassName} ${isActive ? 'active !text-primary' : 'text-base-content'} w-full whitespace-nowrap`}
-                aria-current={isActive ? 'true' : undefined}
-                onClick={() => {
-                  if (disabled) return;
-                  onChange(item.value);
-                  setIsOpen(false);
-                  buttonRef.current?.focus();
-                }}
-                onKeyDown={(event) => {
-                  const index = items.indexOf(item);
-                  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    const offset = event.key === 'ArrowDown' ? 1 : -1;
-                    const next = (index + offset + items.length) % items.length;
-                    optionRefs.current[next]?.focus();
-                  } else if (event.key === 'Home') {
-                    event.preventDefault();
-                    optionRefs.current[0]?.focus();
-                  } else if (event.key === 'End') {
-                    event.preventDefault();
-                    optionRefs.current[items.length - 1]?.focus();
-                  }
-                }}
-              >
-                {item.label}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+      {isOpen && (
+        <ul
+          id={menuId}
+          role="listbox"
+          aria-label={ariaLabel}
+          // Focusable so that dragging the scrollbar keeps focus inside and the menu open.
+          tabIndex={-1}
+          className={computedMenuClassName}
+          style={{ maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' }}
+          onKeyDown={onMenuKeyDown}
+        >
+          {options.map((item, index) => {
+            const isActive = index === selectedIndex;
+            return (
+              <li key={item.value} role="none" className="w-full">
+                <button
+                  ref={(element) => {
+                    optionRefs.current[index] = element;
+                  }}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  // Options mount when the menu opens, so this moves focus into the open menu.
+                  autoFocus={index === Math.max(0, selectedIndex)}
+                  aria-selected={isActive}
+                  className={`${itemClassName} ${isActive ? 'active !text-primary' : 'text-base-content'} w-full`}
+                  onClick={() => {
+                    close();
+                    if (!isActive) onChange(item.value);
+                  }}
+                >
+                  {item.label}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </div>
   );
 }

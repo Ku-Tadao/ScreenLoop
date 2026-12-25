@@ -23,8 +23,8 @@ const sandbox = {
         jsx: (type, props) => ({ type, props }),
         jsxs: (type, props) => ({ type, props }),
       };
-    if (name === "framer-motion")
-      return { motion: { div: "div" }, AnimatePresence: "div" };
+    if (name === "./Rows")
+      return { RadioGroup: "div", SettingRow: "div", SettingToggle: "div" };
     if (name.endsWith("DropdownSelect"))
       return { __esModule: true, default: "Dropdown" };
     if (name.endsWith("Models/types"))
@@ -83,7 +83,15 @@ assert.equal(
   "svt-6",
   "NVIDIA hardware must not override CPU AV1 preset",
 );
+assert.equal(
+  view.updates.clipVideoBitrate,
+  undefined,
+  "quality-based mode survives a codec change",
+);
 assert.equal(view.controls.get("Clip CPU quality").items.length, 52);
+view = render({ clipVideoBitrate: 8000 });
+view.controls.get("Clip codec").onChange("av1");
+assert.equal(view.updates.clipVideoBitrate, 400);
 state.hasLoadedObs = false;
 view = render({
   clipCodec: "av1",
@@ -125,6 +133,40 @@ assert.ok(
   !view.controls.get("Clip codec").items.some((item) => item.value === "av1"),
   "software AV1 is not evidence of GPU support",
 );
+// Typed numbers: unusable text keeps the saved value, everything else is rounded and clamped.
+const draftSandbox = {
+  exports: {},
+  require: () => ({ useState: () => [null, () => {}] }),
+};
+vm.runInNewContext(
+  ts.transpileModule(
+    readFileSync(
+      new URL(
+        "../Frontend/src/Components/Settings/useDraftNumber.ts",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS } },
+  ).outputText,
+  draftSandbox,
+);
+const { parseDraft } = draftSandbox.exports;
+const seconds = { min: 5, max: 3600 };
+for (const [text, expected] of [
+  ["", null],
+  ["  ", null],
+  ["abc", null],
+  ["Infinity", null],
+  ["0", 5],
+  ["-20", 5],
+  ["1e9", 3600],
+  ["29.6", 30],
+  ["600", 600],
+])
+  assert.equal(parseDraft(text, seconds), expected, `draft "${text}"`);
+assert.equal(parseDraft("0.42", { min: 0, max: 2, step: 0.02 }), 0.42);
+
 console.log(
-  "Settings regressions passed (CPU/GPU transitions, hardware availability, CRF ranges, and bitrate mode).",
+  "Settings regressions passed (CPU/GPU transitions, hardware availability, CRF ranges, bitrate mode, and number input limits).",
 );

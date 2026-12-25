@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { Content, BookmarkType, Segment, Bookmark } from '../Models/types';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
+import { frameUrl, videoUrl, waveformUrl } from '../Utils/MediaUrls';
 import { useSettings, useSettingsUpdater } from '../Context/SettingsContext';
 import { useAppState } from '../Context/AppStateContext';
 import { openFileLocation } from '../Utils/FileUtils';
@@ -48,7 +49,6 @@ import {
 } from 'lucide-react';
 import SegmentCard from '../Components/SegmentCard';
 import { useAudioTracks } from '../Hooks/useAudioTracks';
-import { AnimatePresence, motion } from 'framer-motion';
 import Button from '../Components/Button';
 import DropdownSelect from '../Components/DropdownSelect';
 
@@ -114,6 +114,95 @@ function renderWaveformRegion(
   }
 }
 
+// Format time in seconds to "HH:MM:SS" when needed, otherwise "MM:SS"
+const formatTime = (time: number) => {
+  const totalSeconds = Math.max(0, Math.floor(time));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours.toString()}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+  }
+  return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
+};
+
+// Ruler steps in seconds, each with the number of parts its minor ticks split it into.
+const RULER_STEPS = [
+  [0.1, 5],
+  [0.2, 4],
+  [0.5, 5],
+  [1, 5],
+  [2, 4],
+  [5, 5],
+  [10, 5],
+  [15, 3],
+  [30, 3],
+  [60, 4],
+  [120, 4],
+  [300, 5],
+  [600, 5],
+  [900, 3],
+  [1800, 3],
+  [3600, 4],
+  [7200, 4],
+] as const;
+const MIN_LABEL_SPACING = 64;
+const MIN_BOOKMARK_SPACING = 26;
+
+// Only the visible page and its neighbours are drawn: at 500x zoom a full ruler is thousands of ticks.
+const TimelineRuler = React.memo(function TimelineRuler({
+  duration,
+  pixelsPerSecond,
+  page,
+  pageWidth,
+}: {
+  duration: number;
+  pixelsPerSecond: number;
+  page: number;
+  pageWidth: number;
+}) {
+  if (duration <= 0 || pixelsPerSecond <= 0) return null;
+  const [step, parts] =
+    RULER_STEPS.find(([seconds]) => seconds * pixelsPerSecond >= MIN_LABEL_SPACING) ??
+    RULER_STEPS[RULER_STEPS.length - 1];
+  const width = step * pixelsPerSecond;
+  const total = duration * pixelsPerSecond;
+  const first = Math.max(0, Math.floor(((page - 1) * pageWidth) / width));
+  const last = Math.min(Math.ceil(total / width), Math.ceil(((page + 2) * pageWidth) / width));
+
+  return Array.from({ length: Math.max(0, last - first) }, (_, i) => {
+    const index = first + i;
+    const left = index * width;
+    const time = Math.round(index * step * 10) / 10;
+    return (
+      <div
+        key={index}
+        className="ed-ruler-step"
+        style={{ left, width, backgroundSize: `${width / parts}px 5px` }}
+      >
+        {index > 0 && left < total - MIN_LABEL_SPACING / 2 && (
+          <span>
+            {formatTime(time)}
+            {step < 1 && `.${Math.round((time % 1) * 10)}`}
+          </span>
+        )}
+      </div>
+    );
+  });
+});
+
+// Mouse clicks leave the focus on the page, so Space keeps meaning play/pause instead of pressing
+// the last clicked button again. Tab focus is not affected.
+const keepKeysOnPlayer = (event: React.MouseEvent) => {
+  const button = (event.target as Element).closest('button');
+  if (!button || button.matches('[aria-haspopup="listbox"], [role="option"]')) return;
+  event.preventDefault();
+  (document.activeElement as HTMLElement | null)?.blur();
+};
+
+// Outside the component: the purity lint rule takes a Date.now() in its click handler for a render call.
+const newSegmentId = () => Date.now();
+
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5, 2] as const;
 const formatPlaybackRateLabel = (rate: number) => `${rate}x`;
 
@@ -169,7 +258,7 @@ function TopInfoBar({ video }: { video: Content }) {
       </Button>
       <div className="min-w-0 flex-1">
         <h1 className="mb-1 truncate text-base font-semibold text-base-content">
-          {video.title || video.fileName}
+          {video.title || video.game || video.fileName}
         </h1>
         <div className="flex items-center gap-2 overflow-hidden">
           <span className="whitespace-nowrap">
@@ -181,13 +270,13 @@ function TopInfoBar({ video }: { video: Content }) {
           <span>•</span>
           <span className="flex items-center gap-1 min-w-0">
             <span className="whitespace-nowrap">Location:</span>
-            <a
+            <button
               className="text-gray-300 cursor-pointer hover:underline hover:text-gray-200 truncate"
               onClick={() => openFileLocation(video.filePath)}
               title={video.filePath}
             >
               {video.filePath}
-            </a>
+            </button>
           </span>
         </div>
       </div>
@@ -195,23 +284,40 @@ function TopInfoBar({ video }: { video: Content }) {
   );
 }
 
-// Fetches a video thumbnail from the backend for a specific timestamp
+// Fetches a video frame from the backend. A data URL is freed together with its segment; an object
+// URL would have to be revoked wherever a segment can be replaced, removed or cleared.
 const fetchThumbnailAtTime = async (videoPath: string, timeInSeconds: number): Promise<string> => {
-  const url = `http://localhost:2222/api/thumbnail?input=${encodeURIComponent(videoPath)}&time=${timeInSeconds}`;
-  const response = await fetch(url);
+  // Whole milliseconds: the backend does not accept exponents such as 1e-7.
+  const response = await fetch(frameUrl(videoPath, Math.round(timeInSeconds * 1000) / 1000));
 
   if (!response.ok) {
     throw new Error(`Failed to fetch thumbnail: ${response.statusText}`);
   }
 
   const blob = await response.blob();
-  return URL.createObjectURL(blob);
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
 };
 
+// App re-renders on every backend state push (several a second while recording). The editor only
+// needs the cache folder from that state, so the memo keeps the rest of the pushes out.
+// It memoizes the element because React.memo would freeze the editor's handlers: React 19.2 does not
+// update useEffectEvent callbacks inside a memo component.
 export default function VideoComponent({ video }: { video: Content }) {
+  const { cacheFolder } = useAppState();
+  return useMemo(
+    () => <VideoEditor video={video} cacheFolder={cacheFolder} />,
+    [video, cacheFolder],
+  );
+}
+
+function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: string }) {
   // Context hooks
   const settings = useSettings();
-  const appState = useAppState();
   const updateSettings = useSettingsUpdater();
   const {
     segments,
@@ -229,7 +335,10 @@ export default function VideoComponent({ video }: { video: Content }) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const playerContainerRef = useRef<HTMLDivElement>(null);
-  const latestDraggedSegmentRef = useRef<Segment | null>(null);
+  const latestDraggedSegmentRef = useRef<Pick<Segment, 'id' | 'startTime'> | null>(null);
+  const markerRef = useRef<HTMLDivElement>(null);
+  const seekBarRef = useRef<HTMLInputElement>(null);
+  const timeLabelRef = useRef<HTMLSpanElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const zoomAnimationRef = useRef<number>(0);
   const speedButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -253,7 +362,7 @@ export default function VideoComponent({ video }: { video: Content }) {
   } | null>(null);
 
   // Video state
-  const [currentTime, setCurrentTime] = useState(0);
+  const currentTimeRef = useRef(0);
   const [duration, setDuration] = useState(0);
   const [zoom, setZoom] = useState(1);
 
@@ -263,7 +372,6 @@ export default function VideoComponent({ video }: { video: Content }) {
   const [isPanning, setIsPanning] = useState(false);
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const videoPanStartRef = useRef<{ x: number; y: number } | null>(null);
-  const videoLastPointerRef = useRef<number | null>(null);
   const panMovedRef = useRef(false);
   const videoScaleRef = useRef<number>(videoScale);
 
@@ -349,7 +457,7 @@ export default function VideoComponent({ video }: { video: Content }) {
 
   const clampVideoScale = (s: number) => Math.min(Math.max(s, 1), 4);
 
-  // Change video scale, optionally focusing on a specific point, otherwise center
+  // Change video scale around a point given in player pixels, by default the center
   const applyVideoScale = (desiredScale: number, focusPoint?: { x: number; y: number }) => {
     const videoEl = videoRef.current;
     if (!videoEl) return;
@@ -376,21 +484,31 @@ export default function VideoComponent({ video }: { video: Content }) {
   };
 
   // Wheel zoom handler for the video element (use Ctrl/Meta to activate)
-  const onVideoWheel = (e: React.WheelEvent) => {
+  const onVideoWheel = useEffectEvent((e: WheelEvent) => {
     if (!(e.ctrlKey || e.metaKey)) return;
     e.preventDefault();
-    const videoEl = e.currentTarget;
-    const rect = videoEl.getBoundingClientRect();
-    const currentScale = videoScaleRef.current || 1;
-    const localX = (e.clientX - rect.left) / currentScale;
-    const localY = (e.clientY - rect.top) / currentScale;
+    const player = playerContainerRef.current;
+    if (!player) return;
+    const rect = player.getBoundingClientRect();
     const factor = e.deltaY < 0 ? 1.12 : 0.9;
 
-    applyVideoScale(currentScale * factor, { x: localX, y: localY });
-  };
+    applyVideoScale((videoScaleRef.current || 1) * factor, {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    });
+  });
+
+  // React's wheel listener is passive, so there preventDefault cannot stop the page from zooming too.
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.addEventListener('wheel', onVideoWheel, { passive: false });
+    return () => vid.removeEventListener('wheel', onVideoWheel);
+  }, []);
 
   // Container state
   const [containerWidth, setContainerWidth] = useState(0);
+  const [scrollPage, setScrollPage] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [showNoSegmentsIndicator, setShowNoSegmentsIndicator] = useState(false);
   const [isClipCreatePending, setIsClipCreatePending] = useState(false);
@@ -459,10 +577,29 @@ export default function VideoComponent({ video }: { video: Content }) {
   // Computed values
   const basePixelsPerSecond = duration > 0 ? containerWidth / duration : 0;
   const pixelsPerSecond = basePixelsPerSecond * zoom;
-  useEffect(() => {
-    waveformStateRef.current.pixelsPerSecond = pixelsPerSecond;
-    waveformStateRef.current.duration = duration;
-  }, [pixelsPerSecond, duration]);
+
+  // The playhead moves on every frame, so it is written straight to the DOM. As state it
+  // re-rendered the whole editor on each of those frames.
+  const showTime = useCallback((time: number) => {
+    currentTimeRef.current = time;
+    const { pixelsPerSecond: pps, duration: dur } = waveformStateRef.current;
+    if (markerRef.current) markerRef.current.style.transform = `translateX(${time * pps}px)`;
+    const seekBar = seekBarRef.current;
+    const label = timeLabelRef.current;
+    if (!seekBar || !label) return;
+    const shown = Math.min(time, dur);
+    seekBar.value = String(shown);
+    seekBar.style.setProperty('--seek', `${(shown / Math.max(0.01, dur)) * 100}%`);
+    const text = `${formatTime(time)} / ${formatTime(dur)}`;
+    if (label.textContent !== text) {
+      label.textContent = text;
+      seekBar.setAttribute('aria-valuetext', text);
+    }
+  }, []);
+  useLayoutEffect(() => {
+    waveformStateRef.current = { pixelsPerSecond, duration };
+    showTime(currentTimeRef.current);
+  });
 
   // Make sure bookmarks are only shown when we have valid duration and zoom
   // Prevents weird positioning on initial load
@@ -479,46 +616,20 @@ export default function VideoComponent({ video }: { video: Content }) {
   // Track in-flight thumbnail requests to avoid stale overwrites
   const thumbnailReqTokenRef = useRef<Map<number, number>>(new Map());
 
-  // Refreshes the thumbnail for a segment without overwriting live fields
-  const refreshSegmentThumbnail = async (segment: Segment): Promise<void> => {
-    const id = segment.id;
-    // Read the latest segment from state (may be undefined immediately after add)
-    const current = segmentsRef.current.find((s) => s.id === id);
+  const refreshSegmentThumbnail = async ({
+    id,
+    startTime,
+  }: Pick<Segment, 'id' | 'startTime'>): Promise<void> => {
+    const token = (thumbnailReqTokenRef.current.get(id) ?? 0) + 1;
+    thumbnailReqTokenRef.current.set(id, token);
+    updateSegment({ id, isLoading: true });
 
-    // Mark loading on latest state if present (new segment already has isLoading=true)
-    if (current) {
-      updateSegment({ ...current, isLoading: true });
-    }
-
-    // Bump request token for this id
-    const nextToken = (thumbnailReqTokenRef.current.get(id) ?? 0) + 1;
-    thumbnailReqTokenRef.current.set(id, nextToken);
-
-    try {
-      const latest = segmentsRef.current.find((s) => s.id === id) ?? current ?? segment;
-      // Use the video's filePath from metadata instead of constructing it
-      const thumbnailUrl = await fetchThumbnailAtTime(video.filePath, latest.startTime);
-
-      // Only apply if this is the latest request for this segment
-      if (thumbnailReqTokenRef.current.get(id) === nextToken) {
-        const newest = segmentsRef.current.find((s) => s.id === id) ?? latest;
-        const previousUrl = newest.thumbnailDataUrl;
-        updateSegment({ ...newest, thumbnailDataUrl: thumbnailUrl, isLoading: false });
-        // Each fetch mints a new blob URL. Dragging or resizing a segment refreshes its
-        // thumbnail, so without this the replaced blobs stay in memory for the session.
-        if (previousUrl?.startsWith('blob:')) {
-          URL.revokeObjectURL(previousUrl);
-        }
-      } else {
-        // A newer request already won; this blob would otherwise never be referenced.
-        URL.revokeObjectURL(thumbnailUrl);
-      }
-    } catch {
-      if (thumbnailReqTokenRef.current.get(id) === nextToken) {
-        const newest = segmentsRef.current.find((s) => s.id === id) ?? current ?? segment;
-        updateSegment({ ...newest, isLoading: false });
-      }
-    }
+    const thumbnailDataUrl = await fetchThumbnailAtTime(video.filePath, startTime).catch(
+      () => null,
+    );
+    // Only apply if this is the latest request for this segment
+    if (thumbnailReqTokenRef.current.get(id) !== token) return;
+    updateSegment({ id, isLoading: false, ...(thumbnailDataUrl && { thumbnailDataUrl }) });
   };
 
   // Pause before detaching the element; Web Audio is cleaned up by useAudioTracks.
@@ -611,6 +722,7 @@ export default function VideoComponent({ video }: { video: Content }) {
   // segment deletion when the deleted one was active.
   const activeSegmentIdRef = useRef<number | null>(null);
   const segmentsDirtyRef = useRef<boolean>(true);
+  const [segmentMixActive, setSegmentMixActive] = useState(false);
   const audioTracksRef = useRef(audioTracks);
   useLayoutEffect(() => {
     audioTracksRef.current = audioTracks;
@@ -653,7 +765,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     if (!vid) return;
     let rafId = 0;
     const tick = () => {
-      setCurrentTime(vid.currentTime);
+      showTime(vid.currentTime);
 
       // Per-segment audio mute/volume override
       const at = audioTracksRef.current;
@@ -669,6 +781,7 @@ export default function VideoComponent({ video }: { video: Content }) {
         if (activeId !== activeSegmentIdRef.current || segmentsDirtyRef.current) {
           activeSegmentIdRef.current = activeId;
           segmentsDirtyRef.current = false;
+          setSegmentMixActive(Boolean(activeSeg?.mutedAudioTracks ?? activeSeg?.audioTrackVolumes));
           if (activeSeg) {
             // No saved mutes means "use the default mix", not "unmute Full Mix and every track".
             at.setMuteOverride(activeSeg.mutedAudioTracks ?? null);
@@ -685,37 +798,46 @@ export default function VideoComponent({ video }: { video: Content }) {
       }
     };
     const onPlay = () => {
+      // The play event also arrives for a video that was already playing when this effect ran.
+      cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(tick);
     };
+    // Also covers seeks while paused, when the loop is not running
+    const syncTime = () => showTime(vid.currentTime);
     const onPause = () => {
       cancelAnimationFrame(rafId);
+      syncTime();
     };
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
+    vid.addEventListener('seeking', syncTime);
     if (!vid.paused) onPlay();
     return () => {
       vid.removeEventListener('play', onPlay);
       vid.removeEventListener('pause', onPause);
+      vid.removeEventListener('seeking', syncTime);
       cancelAnimationFrame(rafId);
     };
-  }, [video.fileName]);
+  }, [video.fileName, showTime]);
 
-  // Update container width on window resize
-  useEffect(() => {
-    if (scrollContainerRef.current) {
-      setContainerWidth(scrollContainerRef.current.clientWidth);
-    }
-
-    const handleResize = () => {
-      if (scrollContainerRef.current) {
-        setContainerWidth(scrollContainerRef.current.clientWidth);
-      }
+  // Follow the timeline's own width; the window is not the only thing that changes it
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    const onScroll = () =>
+      setScrollPage(Math.floor(container.scrollLeft / Math.max(1, container.clientWidth)));
+    const measure = () => {
+      setContainerWidth(container.clientWidth);
+      // The page is counted in container widths
+      onScroll();
     };
-
-    window.addEventListener('resize', handleResize);
-
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    container.addEventListener('scroll', onScroll, { passive: true });
     return () => {
-      window.removeEventListener('resize', handleResize);
+      observer.disconnect();
+      container.removeEventListener('scroll', onScroll);
     };
   }, []);
 
@@ -801,6 +923,8 @@ export default function VideoComponent({ video }: { video: Content }) {
     if (!container) return;
 
     const handleWheel = (e: WheelEvent) => {
+      // Shift+wheel and sideways swipes keep their native meaning: scroll the timeline
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       e.preventDefault();
       if (duration === 0) return;
 
@@ -852,7 +976,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     const bpps = containerWidth / duration;
 
     // Anchor point: keep current time marker at same viewport position
-    const markerTime = currentTime;
+    const markerTime = currentTimeRef.current;
     const markerViewportX = markerTime * bpps * zoom - scrollLeft;
 
     // Compute target zoom
@@ -888,11 +1012,15 @@ export default function VideoComponent({ video }: { video: Content }) {
 
   // Apply pending scroll synchronously before browser paint
   useLayoutEffect(() => {
-    if (pendingScrollRef.current !== null && scrollContainerRef.current) {
-      scrollContainerRef.current.scrollLeft = pendingScrollRef.current;
+    const container = scrollContainerRef.current;
+    if (pendingScrollRef.current !== null && container) {
+      container.scrollLeft = pendingScrollRef.current;
       pendingScrollRef.current = null;
+      // The scroll event is a frame late, which would show the ruler empty after a big jump
+      setScrollPage(Math.floor(container.scrollLeft / Math.max(1, container.clientWidth)));
     }
   }, [zoom]);
+  useEffect(() => () => cancelAnimationFrame(zoomAnimationRef.current), []);
 
   // Video control functions
   const handlePlayPause = () => {
@@ -910,10 +1038,7 @@ export default function VideoComponent({ video }: { video: Content }) {
   };
 
   const skipTime = (seconds: number) => {
-    if (videoRef.current) {
-      const newTime = videoRef.current.currentTime + seconds;
-      videoRef.current.currentTime = Math.max(0, Math.min(newTime, videoRef.current.duration));
-    }
+    if (videoRef.current) seekTo(videoRef.current.currentTime + seconds);
   };
 
   const setPlayerVolume = (vol: number) => {
@@ -923,32 +1048,19 @@ export default function VideoComponent({ video }: { video: Content }) {
       setVolume(target);
       return;
     }
+    const muted = target === 0;
     if (audioTracks.isMultiTrack) {
       // Route to master volume -- purely a preview control
       audioTracks.setMasterVolume(target);
-      if (target === 0) {
-        audioTracks.setMasterMuted(true);
-        setIsMuted(true);
-      } else if (audioTracks.masterMuted) {
-        audioTracks.setMasterMuted(false);
-        setIsMuted(false);
-      }
+      audioTracks.setMasterMuted(muted);
     } else {
       el.volume = target;
-      if (target === 0) {
-        el.muted = true;
-        setIsMuted(true);
-      } else if (el.muted) {
-        el.muted = false;
-        setIsMuted(false);
-      }
+      el.muted = muted;
     }
+    setIsMuted(muted);
     setVolume(target);
     localStorage.setItem('ScreenLoop-volume', target.toString());
-    localStorage.setItem(
-      'ScreenLoop-muted',
-      (audioTracks.isMultiTrack ? audioTracks.masterMuted : el.muted).toString(),
-    );
+    localStorage.setItem('ScreenLoop-muted', muted.toString());
   };
 
   // Pointer handlers for panning the video when zoomed
@@ -959,7 +1071,6 @@ export default function VideoComponent({ video }: { video: Content }) {
     // Reset pan-moved flag for this gesture
     panMovedRef.current = false;
     videoPanStartRef.current = { x: e.clientX - videoTranslate.x, y: e.clientY - videoTranslate.y };
-    videoLastPointerRef.current = e.pointerId;
   };
 
   const onVideoPointerMove = (e: React.PointerEvent) => {
@@ -981,7 +1092,6 @@ export default function VideoComponent({ video }: { video: Content }) {
     }
     setIsPanning(false);
     videoPanStartRef.current = null;
-    videoLastPointerRef.current = null;
   };
 
   // Click handler for the video element which suppresses clicks that are actually pans
@@ -1001,44 +1111,29 @@ export default function VideoComponent({ video }: { video: Content }) {
   };
 
   // Fullscreen controls: request browser fullscreen and ask backend for OS-level fullscreen
-  const enterFullscreen = () => {
-    setIsFullscreen(true);
-    sendMessageToBackend('ToggleFullscreen', { enabled: true });
-  };
+  const toggleFullscreen = () => setIsFullscreen((prev) => !prev);
 
-  const exitFullscreen = () => {
-    setIsFullscreen(false);
-    sendMessageToBackend('ToggleFullscreen', { enabled: false });
-  };
-
-  const toggleFullscreen = () => {
-    if (isFullscreen) exitFullscreen();
-    else enterFullscreen();
-  };
-
-  // Prevent page scrollbars while our overlay is active
   useEffect(() => {
-    const el = document.documentElement;
-    const body = document.body;
-    if (isFullscreen) {
-      el.style.overflow = 'hidden';
-      body.style.overflow = 'hidden';
-    } else {
-      el.style.overflow = '';
-      body.style.overflow = '';
-    }
     setVideoTranslate({ x: 0, y: 0 });
     videoScaleRef.current = 1;
     setVideoScale(1);
+    if (!isFullscreen) return;
+
+    // Prevent page scrollbars while our overlay is active
+    const roots = [document.documentElement, document.body];
+    roots.forEach((el) => (el.style.overflow = 'hidden'));
+    sendMessageToBackend('ToggleFullscreen', { enabled: true });
+    // The cleanup also covers an editor that closes while fullscreen, which used to leave the
+    // window maximized.
     return () => {
-      el.style.overflow = '';
-      body.style.overflow = '';
+      roots.forEach((el) => (el.style.overflow = ''));
+      sendMessageToBackend('ToggleFullscreen', { enabled: false });
     };
   }, [isFullscreen]);
 
   const seekTo = (time: number) => {
     const clampedTime = Math.max(0, Math.min(time, duration));
-    setCurrentTime(clampedTime);
+    showTime(clampedTime);
     if (videoRef.current) {
       videoRef.current.currentTime = clampedTime;
     }
@@ -1064,15 +1159,11 @@ export default function VideoComponent({ video }: { video: Content }) {
     setIsInteracting(true);
   };
 
-  const handleMarkerDrag = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleMarkerDrag = (e: MouseEvent) => {
     if (!isDragging || !scrollContainerRef.current) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
     const dragPos = e.clientX - rect.left + scrollContainerRef.current.scrollLeft;
-    const newTime = dragPos / pixelsPerSecond;
-    setCurrentTime(Math.max(0, Math.min(newTime, duration)));
-    if (videoRef.current) {
-      videoRef.current.currentTime = newTime;
-    }
+    seekTo(dragPos / pixelsPerSecond);
   };
 
   const handleMarkerDragEnd = () => {
@@ -1080,47 +1171,10 @@ export default function VideoComponent({ video }: { video: Content }) {
     setTimeout(() => setIsInteracting(false), 0);
   };
 
-  // Format time in seconds to "HH:MM:SS" when needed, otherwise "MM:SS"
-  const formatTime = (time: number) => {
-    const totalSeconds = Math.max(0, Math.floor(time));
-    const hours = Math.floor(totalSeconds / 3600);
-    const minutes = Math.floor((totalSeconds % 3600) / 60);
-    const seconds = totalSeconds % 60;
-    if (hours > 0) {
-      return `${hours.toString()}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-    }
-    return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
-  };
-
-  // Generate major and minor tick marks for the timeline based on zoom level
-  const { majorTicks, minorTicks } = useMemo(() => {
-    const maxTicks = 10;
-    const minTickSpacing = 50;
-    const totalPixels = duration * pixelsPerSecond;
-    let majorTickInterval = Math.ceil(duration / maxTicks);
-    let approxTickSpacing = totalPixels / (duration / majorTickInterval);
-    while (approxTickSpacing < minTickSpacing) {
-      majorTickInterval *= 2;
-      approxTickSpacing = totalPixels / (duration / majorTickInterval);
-    }
-    const majorTicks: number[] = [];
-    for (let t = majorTickInterval; t < duration; t += majorTickInterval) {
-      majorTicks.push(t);
-    }
-    const minorTicks: number[] = [];
-    const minorTicksPerMajor = 9;
-    const minorInterval = majorTickInterval / minorTicksPerMajor;
-    for (let t = minorInterval; t < duration; t += minorInterval) {
-      if (Math.abs(t % majorTickInterval) < 0.0001) continue;
-      minorTicks.push(t);
-    }
-    return { majorTicks, minorTicks };
-  }, [duration, pixelsPerSecond]);
-
   // Add a new segment at the current video position
   const handleAddSegment = async () => {
     if (!videoRef.current) return;
-    const start = currentTime;
+    const start = videoRef.current.currentTime;
     // Default to 10% of the visible timeline, capped at 2 minutes and clamped to video duration
     const visibleDuration = duration / zoom;
     const segmentDuration = Math.min(120, Math.max(6, visibleDuration * 0.1));
@@ -1128,7 +1182,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     const ownSegments = segments.filter((s) => s.fileName === video.fileName);
 
     const newSegment: Segment = {
-      id: Date.now(),
+      id: newSegmentId(),
       type: video.type,
       startTime: start,
       endTime: end,
@@ -1151,12 +1205,14 @@ export default function VideoComponent({ video }: { video: Content }) {
     refreshSegmentThumbnail(newSegment);
   };
 
+  // Failed clips stay in the list for a few seconds to show their error; they must not block a retry
+  const isCreatingClip =
+    isClipCreatePending || Object.values(clippingProgress).some((clip) => clip.progress >= 0);
+
   // Create a clip from current segments
   const handleCreateClip = () => {
     if (!isConnected || invalidClipSize) return;
-    if (isClipCreatePending || Object.keys(clippingProgress).length > 0) {
-      return;
-    }
+    if (isCreatingClip) return;
 
     if (segments.length === 0) {
       setShowNoSegmentsIndicator(true);
@@ -1185,14 +1241,15 @@ export default function VideoComponent({ video }: { video: Content }) {
   };
 
   useEffect(() => {
-    if (Object.keys(clippingProgress).length > 0) {
+    // A request lost with the connection never gets a progress message
+    if (!isConnected || Object.keys(clippingProgress).length > 0) {
       setIsClipCreatePending(false);
     }
-  }, [clippingProgress]);
+  }, [clippingProgress, isConnected]);
 
   // Handle segment drag and drop operations (drag start removed to allow segment click-through)
 
-  const handleSegmentDrag = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleSegmentDrag = (e: MouseEvent) => {
     if (!scrollContainerRef.current) return;
     if ((e.buttons & 1) !== 1 && dragState.id == null) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
@@ -1218,9 +1275,9 @@ export default function VideoComponent({ video }: { video: Content }) {
       const segLength = seg.endTime - seg.startTime;
       let newStart = cursorTime - activeOffset;
       newStart = Math.max(0, Math.min(newStart, duration - segLength));
-      const updatedSegment = { ...seg, startTime: newStart, endTime: newStart + segLength };
-      updateSegment(updatedSegment);
-      latestDraggedSegmentRef.current = updatedSegment;
+      const moved = { id: seg.id, startTime: newStart, endTime: newStart + segLength };
+      updateSegment(moved);
+      latestDraggedSegmentRef.current = moved;
     }
   };
 
@@ -1229,16 +1286,13 @@ export default function VideoComponent({ video }: { video: Content }) {
     setDragState({ id: null, offset: 0 });
     dragCandidateRef.current = null;
     setTimeout(() => setIsInteracting(false), 0);
-    if (draggedId != null && latestDraggedSegmentRef.current) {
-      const seg = latestDraggedSegmentRef.current;
-      latestDraggedSegmentRef.current = null;
-      void refreshSegmentThumbnail(seg);
-    }
+    if (draggedId != null) refreshMovedThumbnail();
   };
 
   // Start a potential drag on mousedown without blocking click-through
   const handleSegmentMouseDown = (e: React.MouseEvent<HTMLDivElement>, id: number) => {
-    if (!scrollContainerRef.current) return;
+    // A press on an edge bubbles up to here; it resizes and must not move the segment as well
+    if (!scrollContainerRef.current || resizeCandidateRef.current) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
     const dragPos = e.clientX - rect.left + scrollContainerRef.current.scrollLeft;
     const cursorTime = dragPos / pixelsPerSecond;
@@ -1292,16 +1346,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     renderWaveformBuffer();
   }, [renderWaveformBuffer]);
 
-  const waveformFolder =
-    video.type === 'Session'
-      ? 'Full Sessions'
-      : video.type === 'Buffer'
-        ? 'Replay Buffers'
-        : video.type === 'Clip'
-          ? 'Clips'
-          : 'Highlights';
-  const waveformPath = `${appState.cacheFolder}/waveforms/${waveformFolder}/${video.fileName}.peaks.json`;
-  const waveformUrl = `http://localhost:2222/api/content?input=${encodeURIComponent(waveformPath)}&type=${video.type.toLowerCase()}`;
+  const peaksUrl = waveformUrl(cacheFolder, video);
 
   // Fetch waveform peaks data
   useEffect(() => {
@@ -1311,7 +1356,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     }
 
     let cancelled = false;
-    fetch(waveformUrl)
+    fetch(peaksUrl)
       .then((response) => response.json())
       .then((peaksData) => {
         if (cancelled) return;
@@ -1336,7 +1381,7 @@ export default function VideoComponent({ video }: { video: Content }) {
       cancelled = true;
       peaksRef.current = null;
     };
-  }, [settings.showAudioWaveformInTimeline, renderWaveformBuffer, waveformUrl]);
+  }, [settings.showAudioWaveformInTimeline, renderWaveformBuffer, peaksUrl]);
 
   // Re-render waveform buffer when zoom changes
   useEffect(() => {
@@ -1372,7 +1417,38 @@ export default function VideoComponent({ video }: { video: Content }) {
     resizeCandidateRef.current = { id, direction, startClientX: e.clientX };
   };
 
-  const handleSegmentResize = (e: React.MouseEvent<HTMLDivElement>) => {
+  const resizeSegment = (seg: Segment, direction: 'start' | 'end', time: number) => {
+    if (direction === 'start') {
+      const startTime = Math.max(0, Math.min(time, seg.endTime - 0.1));
+      updateSegment({ id: seg.id, startTime });
+      latestDraggedSegmentRef.current = { id: seg.id, startTime };
+      seekTo(startTime);
+    } else {
+      // The thumbnail shows the first frame, so moving the end needs no new one
+      const endTime = Math.min(duration, Math.max(time, seg.startTime + 0.1));
+      updateSegment({ id: seg.id, endTime });
+      seekTo(endTime);
+    }
+  };
+
+  const refreshMovedThumbnail = () => {
+    const moved = latestDraggedSegmentRef.current;
+    latestDraggedSegmentRef.current = null;
+    if (moved) void refreshSegmentThumbnail(moved);
+  };
+
+  const handleResizeKeyDown = (
+    e: React.KeyboardEvent,
+    seg: Segment,
+    direction: 'start' | 'end',
+  ) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const delta = (e.shiftKey ? 1 : 0.1) * (e.key === 'ArrowLeft' ? -1 : 1);
+    resizeSegment(seg, direction, (direction === 'start' ? seg.startTime : seg.endTime) + delta);
+  };
+
+  const handleSegmentResize = (e: MouseEvent) => {
     if (!scrollContainerRef.current) return;
     if ((e.buttons & 1) !== 1 && resizingSegmentId == null) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
@@ -1393,38 +1469,15 @@ export default function VideoComponent({ video }: { video: Content }) {
     const activeDir = resizeDirection ?? resizeCandidateRef.current?.direction ?? null;
     if (activeId == null || !activeDir) return;
     const seg = segments.find((s) => s.id === activeId);
-    if (!seg) return;
-
-    let updatedSegment;
-    if (activeDir === 'start') {
-      const newStart = Math.max(0, Math.min(t, seg.endTime - 0.1));
-      updatedSegment = { ...seg, startTime: newStart };
-    } else {
-      const newEnd = Math.min(duration, Math.max(t, seg.startTime + 0.1));
-      updatedSegment = { ...seg, endTime: newEnd };
-    }
-    latestDraggedSegmentRef.current = updatedSegment;
-    updateSegment(updatedSegment);
-
-    // While resizing, keep the video time at the active edge and update marker state
-    const edgeTime = activeDir === 'start' ? updatedSegment.startTime : updatedSegment.endTime;
-    if (videoRef.current) {
-      const clamped = Math.max(0, Math.min(edgeTime, duration));
-      videoRef.current.currentTime = clamped;
-    }
-    setCurrentTime(edgeTime);
+    // While resizing, the video follows the active edge
+    if (seg) resizeSegment(seg, activeDir, t);
   };
 
   const handleSegmentResizeEnd = () => {
     setResizingSegmentId(null);
     setResizeDirection(null);
     resizeCandidateRef.current = null;
-    setIsInteracting(false);
-    if (latestDraggedSegmentRef.current) {
-      const seg = latestDraggedSegmentRef.current;
-      latestDraggedSegmentRef.current = null;
-      void refreshSegmentThumbnail(seg);
-    }
+    refreshMovedThumbnail();
   };
 
   const handleGlobalMouseUp = useEffectEvent(() => {
@@ -1435,25 +1488,50 @@ export default function VideoComponent({ video }: { video: Content }) {
     resizeCandidateRef.current = null;
   });
 
+  // On the window, so a drag continues when the pointer slips off the thin timeline
+  const handleGlobalMouseMove = useEffectEvent((e: MouseEvent) => {
+    const isActive = isDragging || dragState.id !== null || resizingSegmentId !== null;
+    if (isActive && (e.buttons & 1) !== 1) {
+      // The button was released where the page could not see it
+      handleGlobalMouseUp();
+      return;
+    }
+    handleSegmentDrag(e);
+    handleSegmentResize(e);
+    handleMarkerDrag(e);
+  });
+
   useEffect(() => {
     window.addEventListener('mouseup', handleGlobalMouseUp);
-    return () => window.removeEventListener('mouseup', handleGlobalMouseUp);
+    window.addEventListener('mousemove', handleGlobalMouseMove);
+    return () => {
+      window.removeEventListener('mouseup', handleGlobalMouseUp);
+      window.removeEventListener('mousemove', handleGlobalMouseMove);
+    };
   }, []);
 
   // Right-click to remove segment disabled to keep segments click-through
 
-  // Move segment card in the sidebar
-  const moveCard = (dragIndex: number, hoverIndex: number) => {
-    const newSegments = [...segments];
-    const [removed] = newSegments.splice(dragIndex, 1);
-    newSegments.splice(hoverIndex, 0, removed);
-    updateSegmentsArray(newSegments);
-  };
-
-  // Get video source URL - use the filePath from metadata
-  const getVideoPath = (): string => {
-    return `http://localhost:2222/api/content?input=${encodeURIComponent(video.filePath)}&type=${video.type.toLowerCase()}`;
-  };
+  // Stable callbacks: SegmentCard is memoized, and new functions would re-render every card
+  const moveCard = useCallback(
+    (dragIndex: number, hoverIndex: number) =>
+      updateSegmentsArray((prev) => {
+        const next = [...prev];
+        const [removed] = next.splice(dragIndex, 1);
+        next.splice(hoverIndex, 0, removed);
+        return next;
+      }),
+    [updateSegmentsArray],
+  );
+  const setSegmentMutedTracks = useCallback(
+    (id: number, mutedAudioTracks: number[]) => updateSegment({ id, mutedAudioTracks }),
+    [updateSegment],
+  );
+  const setSegmentVolumes = useCallback(
+    (id: number, audioTrackVolumes: Record<number, number>) =>
+      updateSegment({ id, audioTrackVolumes }),
+    [updateSegment],
+  );
 
   const [fileCopied, setFileCopied] = useState(false);
 
@@ -1482,6 +1560,22 @@ export default function VideoComponent({ video }: { video: Content }) {
   const filteredBookmarks = useMemo(() => {
     return bookmarks.filter((bookmark) => selectedBookmarkTypes.has(bookmark.type));
   }, [bookmarks, selectedBookmarkTypes]);
+
+  // Markers closer together than their own width would cover each other, so they share one
+  const bookmarkGroups = useMemo(() => {
+    if (!bookmarksReady) return [];
+    const groups: { left: number; items: { bookmark: Bookmark; time: number }[] }[] = [];
+    filteredBookmarks
+      .map((bookmark) => ({ bookmark, time: timeStringToSeconds(bookmark.time) }))
+      .sort((a, b) => a.time - b.time)
+      .forEach((item) => {
+        const left = item.time * pixelsPerSecond;
+        const last = groups[groups.length - 1];
+        if (last && left - last.left < MIN_BOOKMARK_SPACING) last.items.push(item);
+        else groups.push({ left, items: [item] });
+      });
+    return groups;
+  }, [filteredBookmarks, pixelsPerSecond, bookmarksReady]);
 
   const toggleBookmarkType = (type: BookmarkType) => {
     setSelectedBookmarkTypes((prev) => {
@@ -1553,6 +1647,11 @@ export default function VideoComponent({ video }: { video: Content }) {
   // Toggle mute state
   const toggleMute = () => {
     if (videoRef.current) {
+      if (volume === 0) {
+        // Unmuting at zero volume would stay silent
+        setPlayerVolume(0.5);
+        return;
+      }
       if (audioTracks.isMultiTrack) {
         // Master mute for multi-track: silences all audio elements
         const newMuted = !audioTracks.masterMuted;
@@ -1570,46 +1669,41 @@ export default function VideoComponent({ video }: { video: Content }) {
   };
 
   const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    if (document.querySelector('dialog[open]')) return;
     const target = event.target as HTMLElement;
-    const isInteractiveTarget =
-      target.matches(
-        'input, textarea, select, button, a[href], [contenteditable="true"], [role="button"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="slider"]',
-      ) || Boolean(target.closest('button, a[href], [role="button"], [role="menuitem"]'));
+    // The seek bar is left out: its own arrow step is a hundredth of a second
+    const usesAllKeys = target.closest(
+      'input:not([data-seek]), textarea, select, [contenteditable="true"], [aria-haspopup="listbox"], [role="listbox"], [role="slider"]',
+    );
+    if (usesAllKeys) return;
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
 
-    if (
-      (event.code === 'Space' || event.key === ' ' || event.key === 'Spacebar') &&
-      !isInteractiveTarget
-    ) {
-      if (event.repeat) return;
+    if (key === ' ') {
+      // Space presses a focused button
+      if (event.repeat || target.closest('button, a[href], [role="button"]')) return;
       event.preventDefault();
       handlePlayPause();
-    } else if ((event.key === 'f' || event.key === 'F') && !isInteractiveTarget) {
+    } else if (key === 'f') {
       if (event.repeat) return;
       event.preventDefault();
       toggleFullscreen();
-    } else if (event.key === 'ArrowLeft' && !isInteractiveTarget) {
+    } else if (key === 'ArrowLeft' || key === 'ArrowRight') {
       event.preventDefault();
       showControlsTemporarily();
-      skipTime(-5);
-    } else if (event.key === 'ArrowRight' && !isInteractiveTarget) {
+      skipTime(key === 'ArrowLeft' ? -5 : 5);
+    } else if (key === 'ArrowUp' || key === 'ArrowDown') {
       event.preventDefault();
+      setPlayerVolume(volume + (key === 'ArrowUp' ? 0.05 : -0.05));
       showControlsTemporarily();
-      skipTime(5);
-    } else if (event.key === 'ArrowUp' && !isInteractiveTarget) {
-      event.preventDefault();
-      setPlayerVolume((videoRef.current?.volume ?? volume) + 0.05);
-      showControlsTemporarily();
-    } else if (event.key === 'ArrowDown' && !isInteractiveTarget) {
-      event.preventDefault();
-      setPlayerVolume((videoRef.current?.volume ?? volume) - 0.05);
-      showControlsTemporarily();
-    } else if ((event.key === 'm' || event.key === 'M') && !isInteractiveTarget) {
+    } else if (key === 'm') {
+      if (event.repeat) return;
       event.preventDefault();
       toggleMute();
       showControlsTemporarily();
-    } else if (event.key === 'Escape' && isFullscreen) {
+    } else if (key === 'Escape' && isFullscreen) {
       event.preventDefault();
-      exitFullscreen();
+      setIsFullscreen(false);
     }
   });
 
@@ -1617,6 +1711,9 @@ export default function VideoComponent({ video }: { video: Content }) {
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, []);
+
+  const hasSegmentTools = video.type === 'Session' || video.type === 'Buffer';
+  const hasBookmarkLane = hasSegmentTools || bookmarks.length > 0;
 
   const setPlaybackRateForPlayer = (rate: number) => {
     const r = Math.max(0.25, Math.min(2, rate));
@@ -1658,14 +1755,13 @@ export default function VideoComponent({ video }: { video: Content }) {
           <div className={videoWrapperClassName}>
             <video
               className="w-full h-full object-contain"
-              src={getVideoPath()}
+              src={videoUrl(video)}
               ref={videoRef}
               onClick={onVideoClick}
               onDoubleClick={toggleFullscreen}
               onPointerDown={onVideoPointerDown}
               onPointerMove={onVideoPointerMove}
               onPointerUp={onVideoPointerUp}
-              onWheel={onVideoWheel}
               style={{
                 backgroundColor: 'black',
                 objectFit: 'contain' as const,
@@ -1681,15 +1777,19 @@ export default function VideoComponent({ video }: { video: Content }) {
             className={`absolute left-0 right-0 bottom-0 bg-black/70 pb-2 flex flex-col gap-2 transition-[translate,opacity] duration-300 select-none ${isFullscreen ? '' : 'rounded-b-lg'} ${controlsVisible ? 'translate-y-0' : 'translate-y-full opacity-0 pointer-events-none'}`}
             // Slid off-screen rather than unmounted, so keep its controls out of the tab order.
             inert={!controlsVisible}
+            onMouseDown={keepKeysOnPlayer}
             onMouseEnter={handleControlsMouseEnter}
             onMouseLeave={handleControlsMouseLeave}
           >
             <input
+              ref={seekBarRef}
+              data-seek
               type="range"
+              aria-label="Seek"
               min={0}
               max={Math.max(0.01, duration)}
               step={0.01}
-              value={Math.min(currentTime, duration)}
+              defaultValue={0}
               onChange={(e) => seekTo(parseFloat(e.target.value))}
               onPointerDown={handleSeekPointer}
               onPointerMove={(e) => {
@@ -1697,7 +1797,8 @@ export default function VideoComponent({ video }: { video: Content }) {
               }}
               className="w-full h-5 -my-2 bg-center bg-no-repeat bg-[length:100%_4px] hover:bg-[length:100%_7px] transition-[background-size] duration-300 appearance-none cursor-pointer [&::-webkit-slider-runnable-track]:w-full [&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:bg-transparent [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-3 [&::-webkit-slider-thumb]:h-3 [&::-webkit-slider-thumb]:-mt-1 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-accent [&::-moz-range-track]:w-full [&::-moz-range-track]:h-1 [&::-moz-range-track]:bg-transparent [&::-moz-range-thumb]:w-3 [&::-moz-range-thumb]:h-3 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-accent [&::-moz-range-thumb]:border-0"
               style={{
-                backgroundImage: `linear-gradient(to right, var(--color-accent) ${(Math.min(currentTime, duration) / Math.max(0.01, duration)) * 100}%, #4b5563 ${(Math.min(currentTime, duration) / Math.max(0.01, duration)) * 100}%)`,
+                backgroundImage:
+                  'linear-gradient(to right, var(--color-accent) var(--seek, 0%), #4b5563 var(--seek, 0%))',
               }}
             />
 
@@ -1717,7 +1818,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                     className="text-white transition-colors cursor-pointer hover:text-accent"
                     aria-label={isMuted ? 'Unmute' : 'Mute'}
                   >
-                    {isMuted || volume < 0.2 ? (
+                    {isMuted || volume === 0 ? (
                       <VolumeX className="w-5 h-5" />
                     ) : volume < 0.7 ? (
                       <Volume1 className="w-5 h-5" />
@@ -1730,6 +1831,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                     min="0"
                     max="1"
                     step="0.02"
+                    aria-label="Volume"
                     value={volume}
                     onChange={handleVolumeChange}
                     onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
@@ -1742,9 +1844,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                   />
                 </div>
 
-                <span className="text-xs tabular-nums text-white/90">
-                  {formatTime(currentTime)} / {formatTime(duration)}
-                </span>
+                <span ref={timeLabelRef} className="text-xs tabular-nums text-white/90" />
               </div>
 
               <div className="flex items-center gap-2">
@@ -1752,6 +1852,9 @@ export default function VideoComponent({ video }: { video: Content }) {
                   <div className="relative">
                     <button
                       onClick={() => setShowAudioTracks(!showAudioTracks)}
+                      title="Audio tracks"
+                      aria-label="Audio tracks"
+                      aria-expanded={showAudioTracks}
                       className={`flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 ${showAudioTracks ? 'text-accent bg-accent/20' : ''}`}
                     >
                       <Headphones className="w-4 h-4" />
@@ -1785,6 +1888,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                                 min="0"
                                 max="1"
                                 step="0.02"
+                                aria-label={`${track.name} volume`}
                                 value={vol}
                                 onChange={(e) =>
                                   audioTracks.setTrackVolume(
@@ -1808,6 +1912,11 @@ export default function VideoComponent({ video }: { video: Content }) {
                           </div>
                         );
                       })}
+                      {segmentMixActive && (
+                        <p className="max-w-52 pt-1.5 mt-1 text-[11px] leading-snug text-white/60 border-t border-base-400">
+                          The segment under the playhead plays its own mix.
+                        </p>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1882,9 +1991,6 @@ export default function VideoComponent({ video }: { video: Content }) {
 
                 <button
                   onClick={toggleFullscreen}
-                  onPointerUp={(e) => e.currentTarget.blur()}
-                  onMouseUp={(e) => e.currentTarget.blur()}
-                  onTouchEnd={(e) => e.currentTarget.blur()}
                   className="text-white cursor-pointer transition-colors hover:text-accent"
                   aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
                 >
@@ -1899,93 +2005,61 @@ export default function VideoComponent({ video }: { video: Content }) {
           </div>
         </div>
         <div
-          className="relative w-full mt-2 overflow-x-scroll overflow-y-hidden select-none shrink-0 timeline-wrapper"
+          // The height is fixed with room for the scrollbar, so zooming in does not move the layout
+          className={`relative w-full mt-2 overflow-x-auto overflow-y-hidden select-none shrink-0 timeline-wrapper ${hasBookmarkLane ? 'h-[106px]' : 'h-[82px]'}`}
           ref={scrollContainerRef}
-          onMouseMove={(e) => {
-            handleSegmentDrag(e);
-            handleSegmentResize(e);
-            handleMarkerDrag(e);
-          }}
         >
           <div
-            className="ticks-container relative h-[42px]"
+            className={`relative overflow-hidden ${hasBookmarkLane ? 'h-[44px]' : 'h-[20px]'}`}
             style={{
               width: `${duration * pixelsPerSecond}px`,
               minWidth: '100%',
-              overflow: 'hidden',
             }}
           >
-            <AnimatePresence initial={false}>
-              {bookmarksReady &&
-                filteredBookmarks.map((bookmark, index) => {
-                  const timeInSeconds = timeStringToSeconds(bookmark.time);
-                  const leftPos = timeInSeconds * pixelsPerSecond;
-                  const Icon = getIconMapping(video.igdbId)[bookmark.type as BookmarkType] || Skull;
+            {bookmarkGroups.map(({ left, items }) => {
+              const [{ bookmark, time }] = items;
+              const Icon = getIconMapping(video.igdbId)[bookmark.type] || Skull;
+              const label = items
+                .map(
+                  ({ bookmark: { type, subtype }, time: at }) =>
+                    `${type}${subtype ? ` - ${subtype}` : ''} (${formatTime(at)})`,
+                )
+                .join('\n');
+              // Keep the icon inside the timeline; the stem still marks the exact position
+              const shift =
+                Math.max(11, Math.min(left, duration * pixelsPerSecond - 11)) - left - 11;
+              const remove = () => {
+                if (items.length === 1) handleDeleteBookmark(bookmark.id);
+              };
 
-                  return (
-                    <motion.div
-                      key={`bookmark-${bookmark.id ?? index}`}
-                      initial={{ opacity: 0, scale: 0.5 }}
-                      animate={{ opacity: 1, scale: 1 }}
-                      exit={{ opacity: 0, scale: 0.5 }}
-                      transition={{ duration: 0.1 }}
-                      className="tooltip absolute bottom-0 transform -translate-x-1/2 cursor-pointer z-10 flex flex-col items-center text-[#25272e]"
-                      data-tip={`${bookmark.type}${bookmark.subtype ? ` - ${bookmark.subtype}` : ''} (${bookmark.time})`}
-                      style={{ left: `${leftPos}px` }}
-                      onClick={() => {
-                        const seekTo = Math.max(
-                          0,
-                          timeInSeconds - (bookmark.type == BookmarkType.Manual ? 10 : 5),
-                        );
-                        setCurrentTime(seekTo);
-                        if (videoRef.current) {
-                          videoRef.current.currentTime = seekTo;
-                        }
-                      }}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        handleDeleteBookmark(bookmark.id);
-                      }}
-                    >
-                      <div className="bg-[#EFAF2B] w-[26px] h-[26px] rounded-full flex items-center justify-center mb-0">
-                        <Icon size={18} strokeWidth={2.5} />
-                      </div>
-                      <div className="w-[2px] h-[16px] bg-[#EFAF2B]" />
-                    </motion.div>
-                  );
-                })}
-            </AnimatePresence>
-            {minorTicks.map((tickTime) => {
-              if (tickTime >= duration) return null;
-              const leftPos = tickTime * pixelsPerSecond;
               return (
-                <div
-                  key={`minor-${tickTime}`}
-                  className="absolute bottom-0 h-[6px] border-l border-white/20"
-                  style={{
-                    left: `${leftPos}px`,
-                  }}
-                />
-              );
-            })}
-            {majorTicks.map((tickTime) => {
-              if (tickTime > duration) return null;
-              const leftPos = tickTime * pixelsPerSecond;
-              return (
-                <div
-                  key={`major-${tickTime}`}
-                  className="absolute bottom-0 text-center text-white -translate-x-1/2 select-none whitespace-nowrap"
-                  style={{
-                    left: `${leftPos}px`,
-                  }}
-                >
-                  <span className="absolute bottom-full left-1/2 -translate-x-1/2 text-xs mb-[3px]">
-                    {formatTime(tickTime)}
-                  </span>
-                  <div className="w-[2px] h-[10px] bg-white mx-auto" />
+                <div key={bookmark.id} className="ed-bookmark" style={{ left }}>
+                  <button
+                    style={{ transform: `translateX(${shift}px)` }}
+                    title={`${label}\n${items.length === 1 ? 'Right-click or Delete removes it' : 'Zoom in to separate them'}`}
+                    aria-label={label}
+                    onMouseDown={keepKeysOnPlayer}
+                    onClick={() => seekTo(time - (bookmark.type === BookmarkType.Manual ? 10 : 5))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Delete') remove();
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      remove();
+                    }}
+                  >
+                    <Icon />
+                    {items.length > 1 && <span>{items.length}</span>}
+                  </button>
                 </div>
               );
             })}
+            <TimelineRuler
+              duration={duration}
+              pixelsPerSecond={pixelsPerSecond}
+              page={scrollPage}
+              pageWidth={containerWidth}
+            />
           </div>
           <div
             className="timeline-container bg-base-300 border border-base-400 rounded-lg relative h-[50px] w-full overflow-hidden"
@@ -2008,13 +2082,13 @@ export default function VideoComponent({ video }: { video: Content }) {
             )}
             {sortedSegments.map((seg) => {
               const left = seg.startTime * pixelsPerSecond;
-              const width = (seg.endTime - seg.startTime) * pixelsPerSecond;
+              const width = Math.max(4, (seg.endTime - seg.startTime) * pixelsPerSecond);
               const hidden = seg.fileName !== video.fileName;
               return (
                 <div
                   key={seg.id}
                   className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors overflow-hidden rounded-r-sm rounded-l-sm shadow-md
-                                                bg-primary/20 border border-primary/20`}
+                                                bg-primary/20 border ${hoveredSegmentId === seg.id ? 'border-primary/60' : 'border-primary/20'}`}
                   style={{ left: `${left}px`, width: `${width}px` }}
                   onMouseEnter={() => {
                     setHoveredSegmentId(seg.id);
@@ -2028,14 +2102,13 @@ export default function VideoComponent({ video }: { video: Content }) {
                     removeSegment(seg.id);
                   }}
                 >
-                  <div className="absolute left-0 top-0 h-full w-[4px] bg-accent/80 rounded-l-sm pointer-events-none" />
-                  <div className="absolute right-0 top-0 h-full w-[4px] bg-accent/80 rounded-r-sm pointer-events-none" />
-
                   {audioTracks.isMultiTrack &&
                     video.audioTrackNames &&
                     video.audioTrackNames.length > 1 && (
                       <button
-                        className={`absolute top-[4px] right-[8px] flex items-center justify-center w-4 h-4 rounded z-10 pointer-events-auto cursor-pointer transition-opacity bg-black/45 text-white/70 hover:bg-black/65 ${hoveredSegmentId === seg.id || (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) ? 'opacity-100' : 'opacity-0'}`}
+                        title="Segment audio"
+                        aria-label={`Audio of segment ${formatTime(seg.startTime)} - ${formatTime(seg.endTime)}`}
+                        className={`absolute top-[4px] right-[12px] flex items-center justify-center w-5 h-5 rounded z-10 cursor-pointer transition-opacity focus-visible:opacity-100 bg-black/45 text-white/70 hover:bg-black/65 ${hoveredSegmentId === seg.id || (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) ? 'opacity-100' : 'opacity-0'}`}
                         onMouseDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -2067,29 +2140,37 @@ export default function VideoComponent({ video }: { video: Content }) {
                           );
                         }}
                       >
-                        <Headphones className="w-2.5 h-2.5" />
+                        <Headphones className="w-3 h-3" />
                       </button>
                     )}
 
-                  <div
-                    className="absolute top-0 -left-[8px] w-[18px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                    onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'start')}
-                    aria-label="Resize segment start"
-                  />
-                  <div
-                    className="absolute top-0 -right-[8px] w-[18px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                    onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'end')}
-                    aria-label="Resize segment end"
-                  />
+                  {(['start', 'end'] as const).map((edge) => {
+                    const time = edge === 'start' ? seg.startTime : seg.endTime;
+                    return (
+                      <div
+                        key={edge}
+                        className={`ed-handle ${edge === 'start' ? 'left-0' : 'right-0 justify-end'} ${resizingSegmentId === seg.id && resizeDirection === edge ? 'is-active' : ''}`}
+                        role="slider"
+                        tabIndex={0}
+                        aria-label={`Segment ${edge}`}
+                        aria-valuemin={edge === 'start' ? 0 : seg.startTime}
+                        aria-valuemax={edge === 'start' ? seg.endTime : duration}
+                        aria-valuenow={time}
+                        aria-valuetext={formatTime(time)}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleResizeMouseDown(e, seg.id, edge);
+                        }}
+                        onKeyDown={(e) => handleResizeKeyDown(e, seg, edge)}
+                        onKeyUp={refreshMovedThumbnail}
+                      />
+                    );
+                  })}
                 </div>
               );
             })}
             {resizingSegmentId == null && (
-              <div
-                className="absolute top-0 left-0 z-10 w-1 h-full -translate-x-1/2 rounded-sm shadow cursor-pointer marker bg-accent"
-                style={{ left: `${currentTime * pixelsPerSecond}px` }}
-                onMouseDown={handleMarkerDragStart}
-              />
+              <div ref={markerRef} className="ed-playhead" onMouseDown={handleMarkerDragStart} />
             )}
           </div>
         </div>
@@ -2139,7 +2220,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                               // Muting this track
                               newMuted = [...mutedTracks, i];
                             }
-                            updateSegment({ ...menuSeg, mutedAudioTracks: newMuted });
+                            updateSegment({ id: menuSeg.id, mutedAudioTracks: newMuted });
                           }}
                           className="checkbox checkbox-primary checkbox-xs shrink-0"
                         />
@@ -2153,13 +2234,14 @@ export default function VideoComponent({ video }: { video: Content }) {
                           min="0"
                           max="1"
                           step="0.02"
+                          aria-label={`${name} volume`}
                           value={vol}
                           onChange={(e) => {
                             const newVolumes = {
                               ...trackVolumes,
                               [i]: parseFloat(e.target.value),
                             };
-                            updateSegment({ ...menuSeg, audioTrackVolumes: newVolumes });
+                            updateSegment({ id: menuSeg.id, audioTrackVolumes: newVolumes });
                           }}
                           className={`w-16 h-1 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:border-0 ${
                             isMuted
@@ -2180,12 +2262,12 @@ export default function VideoComponent({ video }: { video: Content }) {
               </div>
             );
           })()}
-        <div className="editor-bar shrink-0">
+        <div className="editor-bar shrink-0" onMouseDown={keepKeysOnPlayer}>
           <div className="ed-group">
             <button
               className="ed-btn"
               onClick={() => skipTime(-5)}
-              title="Back 5s"
+              title="Back 5s (Left)"
               aria-label="Back 5 seconds"
             >
               <RotateCcw />
@@ -2193,7 +2275,7 @@ export default function VideoComponent({ video }: { video: Content }) {
             <button
               className="ed-btn ed-play"
               onClick={handlePlayPause}
-              title={isPlaying ? 'Pause' : 'Play'}
+              title={isPlaying ? 'Pause (Space)' : 'Play (Space)'}
               aria-label={isPlaying ? 'Pause' : 'Play'}
             >
               {isPlaying ? <Pause /> : <Play />}
@@ -2201,13 +2283,13 @@ export default function VideoComponent({ video }: { video: Content }) {
             <button
               className="ed-btn"
               onClick={() => skipTime(5)}
-              title="Forward 5s"
+              title="Forward 5s (Right)"
               aria-label="Forward 5 seconds"
             >
               <RotateCw />
             </button>
           </div>
-          {(video.type === 'Session' || video.type === 'Buffer') && (
+          {hasSegmentTools && (
             <>
               <button className="ed-btn" onClick={handleAddSegment}>
                 {showNoSegmentsIndicator && <span className="ed-dot animate-pulse" />}
@@ -2241,20 +2323,15 @@ export default function VideoComponent({ video }: { video: Content }) {
               <button
                 className="ed-btn ed-cta"
                 onClick={handleCreateClip}
-                disabled={
-                  !isConnected ||
-                  invalidClipSize ||
-                  isClipCreatePending ||
-                  Object.keys(clippingProgress).length > 0
-                }
+                disabled={!isConnected || invalidClipSize || isCreatingClip}
                 title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
               >
-                {isClipCreatePending ? (
+                {isCreatingClip ? (
                   <span className="loading loading-spinner w-4 h-4" />
                 ) : (
                   <Clapperboard />
                 )}
-                <span>{isClipCreatePending ? 'Creating...' : 'Create Clip'}</span>
+                <span>{isCreatingClip ? 'Creating...' : 'Create Clip'}</span>
               </button>
             </>
           )}
@@ -2271,7 +2348,7 @@ export default function VideoComponent({ video }: { video: Content }) {
           )}
 
           <div className="flex items-center gap-2 ml-auto">
-            {(video.type === 'Session' || video.type === 'Buffer') && (
+            {hasSegmentTools && (
               <div className="ed-group">
                 {availableBookmarkTypes.map((type) => (
                   <button
@@ -2279,7 +2356,8 @@ export default function VideoComponent({ video }: { video: Content }) {
                     onClick={() => toggleBookmarkType(type)}
                     className={`ed-btn ${selectedBookmarkTypes.has(type) ? 'is-on' : ''}`}
                     aria-pressed={selectedBookmarkTypes.has(type)}
-                    title={`${type} bookmarks`}
+                    title={`${selectedBookmarkTypes.has(type) ? 'Hide' : 'Show'} ${type.toLowerCase()} bookmarks`}
+                    aria-label={`${type} bookmarks`}
                   >
                     {React.createElement(getIconMapping(video.igdbId)[type] || Skull)}
                   </button>
@@ -2320,9 +2398,19 @@ export default function VideoComponent({ video }: { video: Content }) {
           </div>
         </div>
       </div>
-      {(video.type === 'Session' || video.type === 'Buffer') && (
+      {hasSegmentTools && (
         <div className="flex flex-col h-full pt-4 pl-4 pr-1 border-l bg-base-300 text-neutral-content w-52 2xl:w-70.25 border-base-400">
-          <div className="flex-1 p-1 mt-1 overflow-y-scroll">
+          <div className="flex-1 min-h-0 p-1 mt-1 overflow-y-auto [scrollbar-gutter:stable]">
+            {segments.length === 0 && (
+              <div className="ed-empty">
+                <SquarePlus />
+                <p>No segments yet</p>
+                <span>
+                  Add one at the playhead, then drag its edges. Create Clip joins them from top to
+                  bottom.
+                </span>
+              </div>
+            )}
             {segments.map((seg, index) => (
               <SegmentCard
                 key={seg.id}
@@ -2334,18 +2422,8 @@ export default function VideoComponent({ video }: { video: Content }) {
                 setHoveredSegmentId={setHoveredSegmentId}
                 removeSegment={removeSegment}
                 audioTrackNames={video.audioTrackNames}
-                onMutedAudioTracksChange={(id, mutedTracks) =>
-                  updateSegment({
-                    ...segments.find((s) => s.id === id)!,
-                    mutedAudioTracks: mutedTracks,
-                  })
-                }
-                onAudioTrackVolumesChange={(id, volumes) =>
-                  updateSegment({
-                    ...segments.find((s) => s.id === id)!,
-                    audioTrackVolumes: volumes,
-                  })
-                }
+                onMutedAudioTracksChange={setSegmentMutedTracks}
+                onAudioTrackVolumesChange={setSegmentVolumes}
               />
             ))}
           </div>

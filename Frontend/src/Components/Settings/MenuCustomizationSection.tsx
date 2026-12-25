@@ -43,6 +43,7 @@ interface RowProps {
   moveRow: (from: number, to: number) => void;
   onDragStart: () => void;
   onDragEnd: () => void;
+  onMoveBy: (id: MenuItemId, step: -1 | 1) => void;
   onToggleVisible: (id: MenuItemId) => void;
   onSetDefault: (id: MenuItemId) => void;
 }
@@ -55,6 +56,7 @@ const MenuRow: React.FC<RowProps> = ({
   moveRow,
   onDragStart,
   onDragEnd,
+  onMoveBy,
   onToggleVisible,
   onSetDefault,
 }) => {
@@ -128,27 +130,42 @@ const MenuRow: React.FC<RowProps> = ({
         <button
           ref={handleRef}
           type="button"
-          aria-label="Drag to reorder"
-          className="text-gray-400 hover:text-gray-200 cursor-grab active:cursor-grabbing"
+          aria-label={`Reorder ${item.id}, position ${index + 1}. Drag, or use the up and down arrow keys.`}
+          title="Drag, or use the arrow keys"
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+            event.preventDefault();
+            const handle = event.currentTarget;
+            onMoveBy(item.id, event.key === 'ArrowUp' ? -1 : 1);
+            // Moving the row in the document drops its focus.
+            requestAnimationFrame(() => {
+              if (document.activeElement === document.body) handle.focus();
+            });
+          }}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded text-gray-400 hover:text-gray-200 cursor-grab active:cursor-grabbing"
         >
           <GripVertical className="w-4 h-4" />
         </button>
         <Icon className="w-5 h-5 text-gray-300 shrink-0" />
-        <span className="font-medium truncate">{item.id}</span>
+        <span className="truncate text-sm font-medium">{item.id}</span>
       </div>
 
       <div className="flex items-center gap-2">
         {forceShownReason === 'content' && (
           <span className="flex items-center gap-1 text-warning text-xs mr-1">
             <AlertTriangle className="w-3.5 h-3.5" />
-            <span>Has content</span>
+            <span>Still shown: it has content</span>
           </span>
         )}
         <button
           type="button"
+          aria-label={`Open ${item.id} on launch`}
+          aria-pressed={isDefault}
+          title={isDefault ? 'Opens on launch' : 'Open this page on launch'}
           onClick={() => onSetDefault(item.id)}
-          disabled={(!item.visible && !isSettings) || isDefault}
-          className={`p-1.5 rounded transition-colors ${
+          // Not disabled while it is the default: that would drop keyboard focus on selection.
+          disabled={!item.visible && !isSettings}
+          className={`p-2 rounded transition-colors ${
             isDefault
               ? 'text-primary cursor-default'
               : 'text-gray-300 hover:text-primary hover:bg-base-300 cursor-pointer disabled:cursor-default disabled:opacity-40 disabled:hover:text-gray-300 disabled:hover:bg-transparent'
@@ -162,9 +179,18 @@ const MenuRow: React.FC<RowProps> = ({
         </button>
         <button
           type="button"
+          aria-label={`Show ${item.id} in the sidebar`}
+          aria-pressed={item.visible || isSettings}
+          title={
+            isSettings
+              ? 'Settings is always shown'
+              : item.visible
+                ? 'Hide from the sidebar'
+                : 'Show in the sidebar'
+          }
           onClick={handleToggleVisible}
           disabled={isSettings}
-          className={`p-1.5 rounded transition-colors ${
+          className={`p-2 rounded transition-colors ${
             isSettings
               ? 'cursor-default text-gray-500'
               : 'cursor-pointer text-gray-300 hover:text-primary hover:bg-base-300'
@@ -213,12 +239,12 @@ export default function MenuCustomizationSection({
   }, [settings.menuItems]);
 
   const moveRow = useCallback((from: number, to: number) => {
-    setLocalItems((prev) => {
-      const next = [...prev];
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      return next;
-    });
+    const next = [...localItemsRef.current];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    // A quick drop ends the drag before React renders, and the drag end saves from this ref.
+    localItemsRef.current = next;
+    setLocalItems(next);
   }, []);
 
   const handleDragStart = useCallback(() => {
@@ -234,6 +260,15 @@ export default function MenuCustomizationSection({
       updateSettings({ menuItems: latest });
     }
   }, [settings.menuItems, updateSettings]);
+
+  const moveBy = (id: MenuItemId, step: -1 | 1) => {
+    const from = sourceItems.findIndex((item) => item.id === id);
+    const to = from + step;
+    if (from < 0 || to < 0 || to >= sourceItems.length) return;
+    const next = [...sourceItems];
+    next.splice(to, 0, ...next.splice(from, 1));
+    updateSettings({ menuItems: next });
+  };
 
   const toggleVisible = (id: MenuItemId) => {
     if (id === 'Settings') return;
@@ -262,12 +297,13 @@ export default function MenuCustomizationSection({
   };
 
   return (
-    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
-      <h2 className="text-xl font-semibold mb-1">Sidebar Menu</h2>
-      <p className="text-sm text-gray-400 mb-4">
-        Drag to reorder. Hide items you don&apos;t use. Pick which page opens on launch.
+    <section>
+      <h3>Sidebar menu</h3>
+      <p className="setting-help mb-4">
+        Drag to reorder, or use the arrow keys on a handle. Hide pages you don&apos;t use and pick
+        the one that opens on launch.
       </p>
-      <div className="space-y-2 max-w-md">
+      <div className="space-y-2">
         {localItems.map((item, index) => {
           const forceShownReason: 'content' | null =
             !item.visible && item.id !== 'Settings' && menuItemHasContent(item.id, appState.content)
@@ -283,12 +319,13 @@ export default function MenuCustomizationSection({
               moveRow={moveRow}
               onDragStart={handleDragStart}
               onDragEnd={handleDragEnd}
+              onMoveBy={moveBy}
               onToggleVisible={toggleVisible}
               onSetDefault={setDefault}
             />
           );
         })}
       </div>
-    </div>
+    </section>
   );
 }

@@ -1,225 +1,113 @@
-import { useEffect, useState } from 'react';
-import { HardDrive } from 'lucide-react';
 import { Settings as SettingsType } from '../../Models/types';
 import { sendMessageToBackend } from '../../Utils/MessageUtils';
 import { useAppState } from '../../Context/AppStateContext';
+import Button from '../Button';
+import { SettingRow, SettingWarning } from './Rows';
+import { useDraftNumber } from './useDraftNumber';
 
 interface StorageSettingsSectionProps {
   settings: SettingsType;
   updateSettings: (updates: Partial<SettingsType>) => void;
 }
 
+// Cleanup keeps 20% of the limit free (StorageService.STORAGE_LIMIT_HEADROOM_PERCENT).
+const CLEANUP_START = 0.8;
+
 export default function StorageSettingsSection({
   settings,
   updateSettings,
 }: StorageSettingsSectionProps) {
-  const appState = useAppState();
-  const [localStorageLimit, setLocalStorageLimit] = useState(String(settings.storageLimit));
-  const maxStorageLimit =
-    appState.contentDriveTotalGb > 0 ? Math.max(1, Math.floor(appState.contentDriveTotalGb)) : 500;
-  const storageHeadroomGb = settings.storageLimit * 0.2;
-  const autoManageStartGb = settings.storageLimit - storageHeadroomGb;
-  const folderUsedPercent =
-    settings.storageLimit > 0
-      ? Math.min(100, (appState.currentFolderSizeGb / settings.storageLimit) * 100)
-      : 0;
-  const autoManageStartPercent = 80;
-  const limitPercentOfDrive =
-    appState.contentDriveTotalGb > 0
-      ? Math.min(100, (settings.storageLimit / appState.contentDriveTotalGb) * 100)
-      : 0;
-  const driveUsedPercent =
-    appState.contentDriveTotalGb > 0
-      ? Math.min(
-          100,
-          ((appState.contentDriveTotalGb - appState.contentDriveFreeGb) /
-            appState.contentDriveTotalGb) *
-            100,
-        )
-      : 0;
+  const {
+    contentDriveTotalGb: driveGb,
+    contentDriveFreeGb: freeGb,
+    currentFolderSizeGb: usedGb,
+  } = useAppState();
+  const limit = useDraftNumber(
+    settings.storageLimit,
+    (storageLimit) => updateSettings({ storageLimit }),
+    // Never below the saved limit: just focusing the field must not lower it.
+    { min: 1, max: Math.max(driveGb > 0 ? Math.floor(driveGb) : 2000, settings.storageLimit) },
+  );
+  const cleanupGb = limit.current * CLEANUP_START;
+  const overGb = usedGb - cleanupGb;
+  const usedPercent = Math.min(100, (usedGb / limit.current) * 100);
 
-  useEffect(() => {
-    setLocalStorageLimit(String(settings.storageLimit));
-  }, [settings.storageLimit]);
-
-  const commitStorageLimit = (value: string) => {
-    const numericLimit = Math.min(
-      maxStorageLimit,
-      Math.max(1, Math.round(Number(value) || settings.storageLimit || 10)),
-    );
-    setLocalStorageLimit(String(numericLimit));
-    updateSettings({ storageLimit: numericLimit });
-  };
+  const folders = [
+    { label: 'Media folder', path: settings.contentFolder, command: 'SetVideoLocation' },
+    {
+      label: 'Thumbnails and metadata folder',
+      path: settings.cacheFolder,
+      command: 'SetCacheLocation',
+    },
+  ];
 
   return (
-    <section className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
-      <h2 className="text-xl font-semibold">Storage and cleanup</h2>
-      <p className="mt-1 text-sm text-screen-muted">Keep ScreenLoop captures under control.</p>
-
-      <div className="mt-8 rounded-lg border border-screen-line bg-screen-surface p-6 text-left shadow-[inset_0_0_40px_rgba(99,247,255,0.025)]">
-        <div className="flex gap-5">
-          <div className="flex h-16 w-16 items-center justify-center rounded bg-screen-raised">
-            <HardDrive className="h-8 w-8 text-primary" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="text-xl font-semibold text-slate-200">Automatic cleanup</h3>
-            <p className="mt-1 max-w-md text-sm text-screen-muted">
-              Automatically deletes the oldest ScreenLoop captures when the media folder reaches 80%
-              of its limit. Favorites, imported files, and manually added videos are protected.
-            </p>
-          </div>
-        </div>
-
-        <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
-          <div className="rounded-lg border border-screen-line bg-screen-main p-3">
-            <div className="text-xs uppercase text-screen-muted">Drive capacity</div>
-            <div className="mt-1 text-xl font-semibold text-slate-200">
-              {appState.contentDriveTotalGb > 0
-                ? `${appState.contentDriveTotalGb.toFixed(2)} GB`
-                : 'Unknown'}
-            </div>
-          </div>
-          <div className="rounded-lg border border-screen-line bg-screen-main p-3">
-            <div className="text-xs uppercase text-screen-muted">Free space</div>
-            <div className="mt-1 text-xl font-semibold text-primary">
-              {appState.contentDriveFreeGb.toFixed(2)} GB
-            </div>
-          </div>
-          <div className="rounded-lg border border-screen-line bg-screen-main p-3">
-            <div className="text-xs uppercase text-screen-muted">Cleanup starts</div>
-            <div className="mt-1 text-xl font-semibold text-slate-200">
-              {autoManageStartGb.toFixed(2)} GB used
-            </div>
-          </div>
-        </div>
-
-        <div className="mt-5">
-          <div className="mb-2 flex items-center justify-between text-xs text-screen-muted">
-            <span>Drive usage</span>
-            <span>
-              {driveUsedPercent.toFixed(1)}% used
-              {limitPercentOfDrive > 0 &&
-                `, ScreenLoop limit is ${limitPercentOfDrive.toFixed(1)}%`}
-            </span>
-          </div>
-          <div className="relative h-2 overflow-hidden rounded-full bg-screen-deep">
-            <div className="h-full bg-primary" style={{ width: `${driveUsedPercent}%` }} />
-            {limitPercentOfDrive > 0 && (
-              <div
-                className="absolute top-0 h-full w-px bg-slate-200/80"
-                style={{ left: `${limitPercentOfDrive}%` }}
-                title="Selected ScreenLoop media-folder limit as a share of this drive"
-              />
-            )}
-          </div>
-        </div>
-
-        <div className="mt-6 rounded-lg border border-screen-line bg-screen-main p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-lg text-slate-300">Media folder size limit</span>
-            <span className="text-sm text-screen-muted">
-              {appState.currentFolderSizeGb.toFixed(2)} GB used
-            </span>
-          </div>
-          <div className="flex items-center gap-4">
+    <section>
+      <div className="setting-rows">
+        <SettingRow
+          label="Media folder size limit"
+          help={`The oldest captures are deleted once the folder reaches 80% of the limit (${cleanupGb.toFixed(1)} GB). Favorites, imported files and manually added videos are kept.`}
+        >
+          <div className="flex items-center gap-3">
             <input
+              {...limit.range}
               aria-label="Media folder size limit"
-              className="range range-xs flex-1 accent-primary"
-              max={maxStorageLimit}
-              min="1"
-              type="range"
-              value={Math.min(maxStorageLimit, Number(localStorageLimit) || 1)}
-              onChange={(e) => setLocalStorageLimit(e.target.value)}
-              onMouseUp={(e) => commitStorageLimit(e.currentTarget.value)}
-              onTouchEnd={(e) => commitStorageLimit(e.currentTarget.value)}
-              onKeyUp={(e) => commitStorageLimit(e.currentTarget.value)}
-              onBlur={(e) => commitStorageLimit(e.currentTarget.value)}
+              className="range range-xs range-primary min-w-0 flex-1 [--range-fill:0]"
             />
             <input
+              {...limit.number}
               aria-label="Media folder size limit in gigabytes"
-              className="h-10 w-24 border border-screen-line bg-screen-surface px-3 text-right text-lg text-slate-200"
-              max={maxStorageLimit}
-              min="1"
-              type="number"
-              value={localStorageLimit}
-              onChange={(e) => setLocalStorageLimit(e.target.value)}
-              onBlur={(e) => commitStorageLimit(e.target.value)}
+              className="input w-24 text-right"
             />
-            <span className="text-screen-muted">GB</span>
+            <span className="setting-unit">GB</span>
           </div>
-          <div className="mt-3">
-            <div className="mb-2 flex items-center justify-between text-xs text-screen-muted">
-              <span>Media folder usage</span>
-              <span>{folderUsedPercent.toFixed(1)}% of selected limit</span>
-            </div>
-            <div className="relative h-1.5 overflow-hidden rounded-full bg-screen-deep">
-              <div className="h-full bg-primary" style={{ width: `${folderUsedPercent}%` }} />
-              <div
-                className="absolute top-0 h-full w-px bg-slate-200/80"
-                style={{ left: `${autoManageStartPercent}%` }}
-                title={`Cleanup starts at ${autoManageStartGb.toFixed(2)} GB used`}
+        </SettingRow>
+        <div className="pb-3">
+          <div className="storage-usage">
+            <div style={{ width: `${usedPercent}%` }} />
+            <span style={{ left: `${CLEANUP_START * 100}%` }} title="Cleanup starts here" />
+          </div>
+          <div className="setting-help flex flex-wrap justify-between gap-x-6">
+            <span>
+              {usedGb.toFixed(1)} GB of {limit.current} GB used
+            </span>
+            <span>
+              {driveGb > 0
+                ? `Drive: ${freeGb.toFixed(1)} GB free of ${driveGb.toFixed(1)} GB`
+                : 'Drive size unknown'}
+            </span>
+          </div>
+          {overGb > 0 ? (
+            <SettingWarning>
+              The folder is {overGb.toFixed(1)} GB over the cleanup point. That much of your oldest
+              captures is deleted at the next cleanup, after a recording or when ScreenLoop starts.
+            </SettingWarning>
+          ) : (
+            driveGb > 0 &&
+            -overGb > freeGb && (
+              <SettingWarning>
+                The drive has only {freeGb.toFixed(1)} GB free, so it fills up before cleanup
+                starts. Lower the limit or free up space.
+              </SettingWarning>
+            )
+          )}
+        </div>
+        {folders.map(({ label, path, command }) => (
+          <SettingRow key={command} label={label}>
+            <div className="flex gap-3">
+              <input
+                aria-label={label}
+                className="input min-w-0 flex-1 text-ellipsis text-screen-muted"
+                value={path}
+                title={path}
+                readOnly
               />
+              <Button aria-label={`Change ${label}`} onClick={() => sendMessageToBackend(command)}>
+                Change
+              </Button>
             </div>
-          </div>
-          <div className="mt-3 flex justify-between text-xs text-screen-muted">
-            <span>Keeps {storageHeadroomGb.toFixed(2)} GB headroom inside the selected limit</span>
-            <span>Slider max: drive capacity ({maxStorageLimit} GB)</span>
-          </div>
-        </div>
-      </div>
-
-      <div className="mt-8 text-left">
-        <label htmlFor="media-folder" className="mb-2 block text-xl text-slate-300">
-          Media folder
-        </label>
-        <div className="flex gap-3">
-          <input
-            id="media-folder"
-            className="h-10 flex-1 rounded-lg border border-screen-line bg-screen-main px-3 text-screen-muted"
-            value={settings.contentFolder}
-            readOnly
-          />
-          <button
-            type="button"
-            className="h-10 border border-screen-line bg-screen-raised px-6 text-slate-200 hover:border-primary"
-            onClick={() => sendMessageToBackend('SetVideoLocation')}
-          >
-            Change
-          </button>
-        </div>
-      </div>
-
-      <div className="mt-6 text-left">
-        <label htmlFor="cache-folder" className="mb-2 block text-xl text-slate-300">
-          Thumbnails and metadata folder
-        </label>
-        <div className="flex gap-3">
-          <input
-            id="cache-folder"
-            className="h-10 flex-1 rounded-lg border border-screen-line bg-screen-main px-3 text-screen-muted"
-            value={settings.cacheFolder}
-            readOnly
-          />
-          <button
-            type="button"
-            className="h-10 border border-screen-line bg-screen-raised px-6 text-slate-200 hover:border-primary"
-            onClick={() => sendMessageToBackend('SetCacheLocation')}
-          >
-            Change
-          </button>
-        </div>
-      </div>
-      <div className="flex items-center mt-4">
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            name="removeOriginalAfterCompression"
-            checked={settings.removeOriginalAfterCompression}
-            onChange={(e) => updateSettings({ removeOriginalAfterCompression: e.target.checked })}
-            className="checkbox checkbox-primary checkbox-sm"
-          />
-          <span className="cursor-pointer">Delete the original after successful compression</span>
-        </label>
+          </SettingRow>
+        ))}
       </div>
     </section>
   );

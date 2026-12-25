@@ -47,7 +47,6 @@ export interface State {
   currentFolderSizeGb: number;
   contentDriveFreeGb: number;
   contentDriveTotalGb: number;
-  systemAudioLevel: number;
   cacheFolder: string;
 }
 
@@ -216,6 +215,17 @@ export const MENU_ITEM_CONTENT_TYPES: Record<MenuItemId, ContentType[]> = {
   Settings: [],
 };
 
+/** Reuses the previous objects for unchanged items, so a push that repeats the library re-renders nothing. */
+export const reuseUnchangedContent = (prev: Content[], next: Content[]): Content[] => {
+  const known = new Map(prev.map((item) => [item.filePath, item]));
+  const merged = next.map((item) => {
+    const old = known.get(item.filePath);
+    return old && JSON.stringify(old) === JSON.stringify(item) ? old : item;
+  });
+  const isSame = merged.length === prev.length && merged.every((item, i) => item === prev[i]);
+  return isSame ? prev : merged;
+};
+
 export const menuItemHasContent = (id: MenuItemId, content: Content[]): boolean => {
   const types = MENU_ITEM_CONTENT_TYPES[id];
   if (types.length === 0) return false;
@@ -300,7 +310,6 @@ export const initialState: State = {
   currentFolderSizeGb: 0,
   contentDriveFreeGb: 0,
   contentDriveTotalGb: 0,
-  systemAudioLevel: 0,
   cacheFolder: '',
 };
 
@@ -404,26 +413,7 @@ export interface SegmentCardProps {
   onAudioTrackVolumesChange?: (id: number, volumes: Record<number, number>) => void;
 }
 
-export interface AiProgress {
-  id: string;
-  progress: number;
-  status: 'processing' | 'done';
-  message: string;
-  content: Content;
-}
-
 export interface MigrationStatus {
   isRunning: boolean;
   currentMigration: string | null;
-}
-
-export interface GameResponse {
-  game: {
-    id: number;
-    name: string;
-    cover?: {
-      id: number;
-      image_id: string;
-    };
-  };
 }

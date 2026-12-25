@@ -1,3 +1,4 @@
+using System.Buffers;
 using Serilog;
 using System.Net;
 using System.Web;
@@ -12,6 +13,8 @@ namespace ScreenLoop.Backend.Api
         private static readonly HttpListener _httpListener = new();
         private static CancellationTokenSource? _cancellationTokenSource;
         private static string? _trustedOrigin;
+        // Each on-demand thumbnail is an ffmpeg process, and a page can ask for dozens at once.
+        private static readonly SemaphoreSlim _thumbnailSlots = new(4);
 
         /// <summary>
         /// Set when the listener could not start. The frontend is not connected yet at that
@@ -60,7 +63,8 @@ namespace ScreenLoop.Backend.Api
                 try
                 {
                     var context = await _httpListener.GetContextAsync();
-                    _ = ProcessRequestAsync(context);
+                    // Off this loop: opening a file on a sleeping disk would hold up every other request.
+                    _ = Task.Run(() => ProcessRequestAsync(context));
                 }
                 catch (HttpListenerException ex) when (ex.ErrorCode == 995)
                 {
@@ -210,7 +214,7 @@ namespace ScreenLoop.Backend.Api
                     Log.Warning(ex, "Could not get last modified time for {Input}", input);
                 }
 
-                using (var fs = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true))
+                using (var fs = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
                 {
                     response.ContentLength64 = fs.Length;
                     await fs.CopyToAsync(response.OutputStream);
@@ -218,7 +222,7 @@ namespace ScreenLoop.Backend.Api
             }
             else
             {
-                if (!double.TryParse(timeParam, System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out double timeSeconds) ||
+                if (!double.TryParse(timeParam, System.Globalization.NumberStyles.AllowDecimalPoint | System.Globalization.NumberStyles.AllowExponent, System.Globalization.CultureInfo.InvariantCulture, out double timeSeconds) ||
                     !double.IsFinite(timeSeconds) ||
                     timeSeconds < 0)
                 {
@@ -239,9 +243,18 @@ namespace ScreenLoop.Backend.Api
                     return;
                 }
 
-                byte[] jpegBytes = await FFmpegService.GenerateThumbnail(input, timeSeconds);
+                byte[] jpegBytes;
+                await _thumbnailSlots.WaitAsync();
+                try
+                {
+                    jpegBytes = await FFmpegService.GenerateThumbnail(input, timeSeconds);
+                }
+                finally
+                {
+                    _thumbnailSlots.Release();
+                }
 
-                if (jpegBytes != null && jpegBytes.Length > 0)
+                if (jpegBytes.Length > 0)
                 {
                     response.ContentType = "image/jpeg";
                     response.AddHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -308,13 +321,15 @@ namespace ScreenLoop.Backend.Api
             long start = 0;
             long end;
 
-            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 262144,
+            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 0,
                 FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
                 long fileLength = fs.Length;
                 end = fileLength - 1;
 
-                if (!string.IsNullOrEmpty(rangeHeader) && rangeHeader.StartsWith("bytes="))
+                // A unit other than bytes must be ignored, which means sending the whole file.
+                bool hasRange = rangeHeader.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase);
+                if (hasRange)
                 {
                     string rangeValue = rangeHeader.Substring(6).Trim();
                     // Multiple ranges are not supported by this lightweight server.
@@ -335,14 +350,14 @@ namespace ScreenLoop.Backend.Api
 
                 long contentLength = end - start + 1;
 
-                response.StatusCode = string.IsNullOrEmpty(rangeHeader) ? (int)HttpStatusCode.OK : (int)HttpStatusCode.PartialContent;
+                response.StatusCode = hasRange ? (int)HttpStatusCode.PartialContent : (int)HttpStatusCode.OK;
                 response.ContentType = "video/mp4";
                 // Accept-Ranges/Content-Range/Content-Length are exposed to fetch() once,
                 // in ProcessRequestAsync; re-adding a narrower list here would drop
                 // Content-Length from the exposed set.
                 response.AddHeader("Accept-Ranges", "bytes");
 
-                if (!string.IsNullOrEmpty(rangeHeader))
+                if (hasRange)
                 {
                     response.AddHeader("Content-Range", $"bytes {start}-{end}/{fileLength}");
                 }
@@ -354,19 +369,27 @@ namespace ScreenLoop.Backend.Api
                     fs.Seek(start, SeekOrigin.Begin);
                 }
 
-                byte[] buffer = new byte[262144];
-                long bytesRemaining = contentLength;
-
-                while (bytesRemaining > 0)
+                // Pooled: a new buffer this size on every seek goes to the large object heap.
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(262144);
+                try
                 {
-                    int bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
-                    int bytesRead = await fs.ReadAsync(buffer, 0, bytesToRead);
+                    long bytesRemaining = contentLength;
 
-                    if (bytesRead == 0)
-                        break;
+                    while (bytesRemaining > 0)
+                    {
+                        int bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
+                        int bytesRead = await fs.ReadAsync(buffer, 0, bytesToRead);
 
-                    await response.OutputStream.WriteAsync(buffer, 0, bytesRead);
-                    bytesRemaining -= bytesRead;
+                        if (bytesRead == 0)
+                            break;
+
+                        await response.OutputStream.WriteAsync(buffer, 0, bytesRead);
+                        bytesRemaining -= bytesRead;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
             }
         }
@@ -407,15 +430,13 @@ namespace ScreenLoop.Backend.Api
 
         private static async Task StreamJsonFile(string fileName, HttpListenerResponse response)
         {
-            var fileInfo = new FileInfo(fileName);
-
             response.StatusCode = (int)HttpStatusCode.OK;
             response.ContentType = "application/json";
             response.AddHeader("Accept-Ranges", "bytes");
-            response.ContentLength64 = fileInfo.Length;
 
-            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 81920, useAsync: true))
+            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 81920, useAsync: true))
             {
+                response.ContentLength64 = fs.Length;
                 await fs.CopyToAsync(response.OutputStream);
             }
         }

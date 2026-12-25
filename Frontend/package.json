@@ -15,8 +15,6 @@
   "dependencies": {
     "@lucide/lab": "^0.1.2",
     "@tailwindcss/vite": "^4.3.3",
-    "@types/semver": "^7.8.0",
-    "autoprefixer": "^10.5.4",
     "framer-motion": "^12.43.0",
     "lucide-react": "^1.34.0",
     "markdown-to-jsx": "^9.10.2",
@@ -26,14 +24,13 @@
     "react-dnd-html5-backend": "^16.0.1",
     "react-dom": "^19.2.8",
     "react-use-websocket": "^4.13.0",
-    "semver": "^7.8.5",
-    "theme-change": "^2.5.2"
+    "semver": "^7.8.5"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@tailwindcss/postcss": "^4.3.3",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
+    "@types/semver": "^7.8.0",
     "@vitejs/plugin-react": "^6.1.0",
     "daisyui": "^5.7.22",
     "eslint": "^10.9.1",

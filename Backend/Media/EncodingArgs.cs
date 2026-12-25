@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using ScreenLoop.Backend.Core.Models;
 using static ScreenLoop.Backend.Utils.GeneralUtils;
 
@@ -93,6 +94,22 @@ namespace ScreenLoop.Backend.Media
 
         public static string GetAudioBitrate(Settings settings, int? audioKbps) =>
             audioKbps is int kbps ? $"{kbps}k" : settings.ClipAudioQuality;
+
+        /// <summary>
+        /// Names the output audio tracks. The names can come from an imported video, so they are
+        /// escaped to stay inside their quotes on the command line.
+        /// </summary>
+        public static string GetTrackTitleArgs(IEnumerable<string> names) =>
+            string.Concat(names.Select((name, i) => $"-metadata:s:a:{i} title=\"{EscapeQuoted(name)}\" "));
+
+        // Backslashes only need doubling in front of a quote, which includes the closing one.
+        private static string EscapeQuoted(string value) =>
+            Regex.Replace(Regex.Replace(value, @"(\\*)""", @"$1$1\"""), @"\\+\z", "$0$0");
+
+        /// <summary>
+        /// One line of an ffmpeg concat list. Inside its single quotes only the quote is special.
+        /// </summary>
+        public static string GetConcatLine(string path) => $"file '{path.Replace("'", "'\\''")}'";
 
         public static (int VideoKbps, int AudioKbps) GetClipBitrates(double totalKbps, int audioTracks, string audioQuality)
         {

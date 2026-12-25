@@ -8,18 +8,52 @@ namespace ScreenLoop.Backend.Media
 {
     internal static class CompressionService
     {
+        private static readonly HashSet<string> _inProgress = new(StringComparer.OrdinalIgnoreCase);
+
+        public static bool IsBusy { get { lock (_inProgress) return _inProgress.Count > 0; } }
+
         public static async Task CompressVideo(string filePath)
+        {
+            // Two runs on one file would write the same temporary file, and the first to finish
+            // could replace the original with the other's half-written output.
+            lock (_inProgress)
+            {
+                if (!_inProgress.Add(filePath))
+                {
+                    Log.Warning($"Already compressing: {filePath}");
+                    return;
+                }
+            }
+
+            try
+            {
+                await CompressVideoCore(filePath);
+            }
+            finally
+            {
+                lock (_inProgress) _inProgress.Remove(filePath);
+            }
+        }
+
+        private static async Task CompressVideoCore(string filePath)
         {
             int processId = Guid.NewGuid().GetHashCode();
             string? tempOutputPath = null;
-            string? createdOutputPath = null;
-            Content.ContentType? createdOutputType = null;
 
             try
             {
                 if (!File.Exists(filePath))
                 {
                     Log.Error($"File not found for compression: {filePath}");
+                    await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = -1, status = "error", message = "The video file no longer exists" });
+                    return;
+                }
+
+                Content? originalContent = AppState.Instance.Content.FirstOrDefault(c => c.FilePath == filePath);
+                if (originalContent == null)
+                {
+                    Log.Error($"Content not found in metadata for file: {filePath}");
+                    await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = -1, status = "error", message = "Content not found in metadata" });
                     return;
                 }
 
@@ -27,7 +61,8 @@ namespace ScreenLoop.Backend.Media
                 string directory = PathUtils.Normalize(Path.GetDirectoryName(filePath)!);
                 string fileName = Path.GetFileNameWithoutExtension(filePath);
                 string extension = Path.GetExtension(filePath);
-                tempOutputPath = PathUtils.Combine(directory, $"{fileName}_temp_compressed{extension}");
+                // Not ".mp4": after a crash the library would pick up the half-written file.
+                tempOutputPath = PathUtils.Combine(directory, $"{fileName}_compressed.partial");
 
                 TimeSpan durationTs = await FFmpegService.GetVideoDuration(filePath);
                 double? duration = durationTs.TotalSeconds > 0 ? durationTs.TotalSeconds : null;
@@ -40,11 +75,16 @@ namespace ScreenLoop.Backend.Media
                 string scaleFilter = EncodingArgs.GetScaleFilter(Settings.Instance.ClipResolution);
                 string videoFilterArgs = string.IsNullOrWhiteSpace(scaleFilter) ? "" : $"-vf {scaleFilter} ";
                 string audioCodecArgs = EncodingArgs.GetAudioCodecArgs(Settings.Instance);
-                string arguments = $"-y -i \"{filePath}\" -map 0:v:0 -map 0:a? {videoFilterArgs}{videoCodecArgs} {audioCodecArgs} -movflags +faststart \"{tempOutputPath}\"";
+                string titleArgs = EncodingArgs.GetTrackTitleArgs(originalContent.AudioTrackNames ?? []);
+                string arguments = $"-y -i \"{filePath}\" -map 0:v:0 -map 0:a? {videoFilterArgs}{videoCodecArgs} {audioCodecArgs} {titleArgs}-movflags +faststart -f mp4 \"{tempOutputPath}\"";
 
+                int lastPercent = 0;
                 await FFmpegService.RunWithProgress(processId, arguments, duration, (progress) =>
                 {
-                    _ = MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = (int)(progress * 100), status = "compressing" });
+                    int percent = Math.Clamp((int)(progress * 100), 0, 100);
+                    if (percent == lastPercent) return;
+                    lastPercent = percent;
+                    _ = MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = percent, status = "compressing" });
                 });
 
                 if (!File.Exists(tempOutputPath))
@@ -65,48 +105,37 @@ namespace ScreenLoop.Backend.Media
                     return;
                 }
 
-                Content? originalContent = AppState.Instance.Content.FirstOrDefault(c => c.FilePath == filePath);
-                if (originalContent == null)
+                // FFmpeg reports success even when a damaged source made it stop early.
+                TimeSpan compressedDuration = await FFmpegService.GetVideoDuration(tempOutputPath);
+                if (compressedDuration < durationTs - TimeSpan.FromSeconds(2))
                 {
-                    Log.Error($"Content not found in metadata for file: {filePath}");
-                    await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = -1, status = "error", message = "Content not found in metadata" });
+                    Log.Error($"Compressed file is incomplete ({compressedDuration} of {durationTs}), keeping original: {filePath}");
+                    await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = -1, status = "error", message = "The compressed video was incomplete, so the original was kept" });
                     return;
                 }
 
+                // Again, because the user may have marked it as a favorite during the encode.
+                originalContent = AppState.Instance.Content.FirstOrDefault(c => c.FilePath == filePath) ?? originalContent;
                 Content.ContentType contentType = originalContent.Type;
-                createdOutputType = contentType;
-                string? game = originalContent.Game;
+                string finalPath = GetAvailableOutputPath(directory, fileName, extension);
+                File.Move(tempOutputPath, finalPath);
+                Log.Information($"Saved compressed file as: {finalPath}");
 
-                string finalPath;
-                if (Settings.Instance.RemoveOriginalAfterCompression)
+                bool metadataSaved = await ContentService.CreateMetadataFile(finalPath, contentType, originalContent.Game ?? "Unknown", originalContent.Bookmarks, originalContent.Title, originalContent.CreatedAt, originalContent.IgdbId, isImported: originalContent.IsImported, audioTrackNames: originalContent.AudioTrackNames, isFavorite: originalContent.IsFavorite);
+                if (!metadataSaved)
                 {
-                    finalPath = GetAvailableOutputPath(directory, fileName, extension);
-                    File.Move(tempOutputPath, finalPath);
-                    createdOutputPath = finalPath;
+                    // The library would not show the new file, and must not lose the original for it.
+                    File.Delete(finalPath);
+                    throw new IOException("The details of the compressed video could not be saved, so the original was kept");
+                }
+                await ContentService.CreateThumbnail(finalPath, contentType);
+                await ContentService.CreateWaveformFile(finalPath, contentType);
 
-                    Log.Information($"Replaced original with compressed file: {finalPath}");
-                    await ContentService.CreateMetadataFile(finalPath, contentType, game ?? "Unknown", originalContent?.Bookmarks, originalContent?.Title, originalContent?.CreatedAt, originalContent?.IgdbId, isImported: originalContent?.IsImported ?? false, audioTrackNames: originalContent?.AudioTrackNames, isFavorite: originalContent?.IsFavorite ?? false);
-                    await ContentService.CreateThumbnail(finalPath, contentType);
-                    await ContentService.CreateWaveformFile(finalPath, contentType);
-
+                // An unknown source duration means the check above could not prove the copy complete.
+                if (Settings.Instance.RemoveOriginalAfterCompression && durationTs > TimeSpan.Zero)
+                {
                     await Task.Delay(500);
                     await ContentService.DeleteContent(filePath, contentType, false);
-                    // The replacement is complete once its sidecars exist and the old
-                    // file deletion has been attempted. Later UI/state refresh failures
-                    // must never erase the only remaining playable copy.
-                    createdOutputPath = null;
-                }
-                else
-                {
-                    finalPath = GetAvailableOutputPath(directory, fileName, extension);
-                    File.Move(tempOutputPath, finalPath);
-                    createdOutputPath = finalPath;
-                    Log.Information($"Saved compressed file as: {finalPath}");
-
-                    await ContentService.CreateMetadataFile(finalPath, contentType, game ?? "Unknown", originalContent?.Bookmarks, originalContent?.Title, originalContent?.CreatedAt, originalContent?.IgdbId, isImported: originalContent?.IsImported ?? false, audioTrackNames: originalContent?.AudioTrackNames, isFavorite: originalContent?.IsFavorite ?? false);
-                    await ContentService.CreateThumbnail(finalPath, contentType);
-                    await ContentService.CreateWaveformFile(finalPath, contentType);
-                    createdOutputPath = null;
                 }
                 await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = 100, status = "done" });
                 await SettingsService.LoadContentFromFolderIntoState();
@@ -114,11 +143,6 @@ namespace ScreenLoop.Backend.Media
             catch (Exception ex)
             {
                 Log.Error(ex, $"Error compressing video: {filePath}");
-
-                if (!string.IsNullOrEmpty(createdOutputPath) && createdOutputType.HasValue)
-                {
-                    await ContentService.DeleteContent(createdOutputPath, createdOutputType.Value, sendToFrontend: false);
-                }
 
                 await MessageService.SendFrontendMessage("CompressionProgress", new { filePath, progress = -1, status = "error", message = ex.Message });
             }
@@ -149,6 +173,5 @@ namespace ScreenLoop.Backend.Media
             }
             return outputPath;
         }
-
     }
 }

@@ -1,14 +1,25 @@
-import { createContext, useContext, useState, ReactNode, useCallback, useEffect } from 'react';
+import {
+  createContext,
+  lazy,
+  Suspense,
+  useContext,
+  useState,
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+} from 'react';
 import {
   isUpdateProgressMessage,
   isReleaseNotesMessage,
-  ReleaseNote,
   isShowReleaseNotesMessage,
 } from '../Models/WebSocketMessages';
 import { useModal } from './ModalContext';
-import ReleaseNotesModal from '../Components/ReleaseNotesModal';
 import { ReleaseNotesContext } from '../App';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
+
+// The markdown renderer is only needed here, so it stays out of the first load.
+const ReleaseNotesModal = lazy(() => import('../Components/ReleaseNotesModal'));
 
 export interface UpdateProgress {
   version: string;
@@ -19,7 +30,6 @@ export interface UpdateProgress {
 
 interface UpdateContextType {
   updateInfo: UpdateProgress | null;
-  releaseNotes: ReleaseNote[];
   openReleaseNotesModal: (filterVersion?: string | null) => void;
   clearUpdateInfo: () => void;
   checkForUpdates: () => void;
@@ -27,43 +37,21 @@ interface UpdateContextType {
 
 const UpdateContext = createContext<UpdateContextType | undefined>(undefined);
 
+const checkForUpdates = () => sendMessageToBackend('CheckForUpdates');
+
 export function UpdateProvider({ children }: { children: ReactNode }) {
   const [updateInfo, setUpdateInfo] = useState<UpdateProgress | null>(null);
-  const [releaseNotes, setReleaseNotes] = useState<ReleaseNote[]>([]);
   const { openModal, closeModal } = useModal();
-
-  // Mocked update info for testing purposes
-  // Uncomment the following useEffect to use mocked data
-  /*
-  // Downloading
-  useEffect(() => {
-    setUpdateInfo({
-      version: '1.2.3',
-      progress: 75,
-      status: 'downloading',
-      message: 'Downloading update...',
-    });
-  }, []);
-
-  // Ready to install
-  useEffect(() => {
-    setUpdateInfo({
-      version: '1.2.3',
-      progress: 100,
-      status: 'ready',
-      message: 'Update ready to install',
-    });
-  }, []);
-  */
-
-  // Access the global release notes context
-  const { setReleaseNotes: setGlobalReleaseNotes } = useContext(ReleaseNotesContext);
+  const { setReleaseNotes } = useContext(ReleaseNotesContext);
 
   const openReleaseNotesModal = useCallback(
     (filterVersion: string | null = __APP_VERSION__) => {
-      openModal(<ReleaseNotesModal onClose={closeModal} filterVersion={filterVersion} />, {
-        size: 'xl',
-      });
+      openModal(
+        <Suspense fallback={<h2 id="modal-title">What's New</h2>}>
+          <ReleaseNotesModal onClose={closeModal} filterVersion={filterVersion} />
+        </Suspense>,
+        { size: 'xl' },
+      );
     },
     [closeModal, openModal],
   );
@@ -81,8 +69,6 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
         // Handle the ReleaseNotes message
         if (message.content && message.content.releaseNotesList) {
           setReleaseNotes(message.content.releaseNotesList);
-          // Also update the global release notes
-          setGlobalReleaseNotes(message.content.releaseNotesList);
         }
       }
 
@@ -97,9 +83,10 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     // Check if there's an old version stored (set during app update)
     const oldVersion = localStorage.getItem('oldAppVersion');
     if (oldVersion) {
-      localStorage.removeItem('oldAppVersion');
-      // Small delay to ensure modal system is ready
+      // Small delay to ensure modal system is ready. The key goes only when the notes open:
+      // cleaning up this effect first would otherwise lose them.
       oldVersionTimer = setTimeout(() => {
+        localStorage.removeItem('oldAppVersion');
         openReleaseNotesModal(oldVersion);
       }, 1000);
     }
@@ -108,30 +95,19 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('websocket-message', handleWebSocketMessage as EventListener);
       if (oldVersionTimer) clearTimeout(oldVersionTimer);
     };
-  }, [openReleaseNotesModal, setGlobalReleaseNotes]);
+  }, [openReleaseNotesModal, setReleaseNotes]);
 
-  const clearUpdateInfo = () => {
-    setUpdateInfo(null);
-    setReleaseNotes([]);
-  };
-
-  const checkForUpdates = () => {
-    sendMessageToBackend('CheckForUpdates');
-  };
-
-  return (
-    <UpdateContext.Provider
-      value={{
-        updateInfo,
-        releaseNotes,
-        openReleaseNotesModal,
-        clearUpdateInfo,
-        checkForUpdates,
-      }}
-    >
-      {children}
-    </UpdateContext.Provider>
+  const contextValue = useMemo(
+    () => ({
+      updateInfo,
+      openReleaseNotesModal,
+      clearUpdateInfo: () => setUpdateInfo(null),
+      checkForUpdates,
+    }),
+    [updateInfo, openReleaseNotesModal],
   );
+
+  return <UpdateContext.Provider value={contextValue}>{children}</UpdateContext.Provider>;
 }
 
 export function useUpdate() {

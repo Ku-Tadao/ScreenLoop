@@ -23,10 +23,12 @@ namespace ScreenLoop.Backend.Windows.Audio
     /// </summary>
     internal static class AppAudioService
     {
-        // Audio pids that need no further look, and how often a still-windowless one was tried.
+        // Audio pids that need no further look, and how many polls the others have been seen in.
         private static readonly HashSet<int> _settledPids = [];
         private static readonly Dictionary<int, int> _attempts = [];
-        private const int MaxAttempts = 30; // an app that shows no window within ~30 polls is given up on
+        // An app still without a window after this many polls (started in the tray) is only looked at
+        // once per this many polls: the scans are too costly to repeat every second for days.
+        private const int MaxAttempts = 30;
 
         public static void Reset()
         {
@@ -48,7 +50,12 @@ namespace ScreenLoop.Backend.Windows.Audio
                 // Forget pids whose session is gone, so a reused pid is looked at again.
                 _settledPids.IntersectWith(sessionPids);
                 foreach (int gone in _attempts.Keys.Except(sessionPids).ToList()) _attempts.Remove(gone);
-                var audioPids = sessionPids.Where(pid => !_settledPids.Contains(pid)).ToList();
+                var audioPids = new List<int>();
+                foreach (int pid in sessionPids.Where(pid => !_settledPids.Contains(pid)))
+                {
+                    int attempt = _attempts[pid] = _attempts.GetValueOrDefault(pid) + 1;
+                    if (attempt <= MaxAttempts || attempt % MaxAttempts == 0) audioPids.Add(pid);
+                }
                 if (audioPids.Count == 0) return result;
 
                 var procs = SnapshotProcesses();
@@ -57,21 +64,14 @@ namespace ScreenLoop.Backend.Windows.Audio
                     audioPids, sessionPids.ToHashSet(), procs, windows.Keys.ToHashSet(), capturedExes, capturedPids, Environment.ProcessId);
 
                 _settledPids.UnionWith(settled);
-                foreach (int pid in audioPids.Where(p => !settled.Contains(p)))
-                {
-                    _attempts[pid] = _attempts.GetValueOrDefault(pid) + 1;
-                    if (_attempts[pid] >= MaxAttempts)
-                    {
-                        _settledPids.Add(pid);
-                        Log.Information($"Per-app audio: {procs.GetValueOrDefault(pid).Exe ?? "pid " + pid} has no window and cannot be captured");
-                    }
-                }
+                foreach (int pid in audioPids.Where(p => !settled.Contains(p) && _attempts[p] == MaxAttempts))
+                    Log.Information($"Per-app audio: {procs.GetValueOrDefault(pid).Exe ?? "pid " + pid} has no window and cannot be captured until it shows one");
 
                 foreach (var (pid, namedBy) in capture)
                 {
                     string exe = procs[namedBy].Exe;
                     var (title, cls) = windows[namedBy];
-                    var app = new AudioApp(exe, GetDisplayName(namedBy, exe), $"{Encode(title)}:{Encode(cls)}:{Encode(exe)}");
+                    var app = new AudioApp(exe, GetDisplayName(namedBy, exe), ObsWindow(title, cls, exe));
                     result.Add(pid == namedBy ? app : app with { Exe = procs[pid].Exe, Pid = pid, Key = $"{exe}>{procs[pid].Exe}" });
                 }
             }
@@ -81,6 +81,39 @@ namespace ScreenLoop.Backend.Windows.Audio
             }
             return result;
         }
+
+        /// <summary>For each exe with a window OBS can find, the string OBS matches that window by.</summary>
+        public static Dictionary<string, string> GetWindowsByExe()
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (pid, (title, cls)) in SnapshotWindows(titledOnly: false).OrderByDescending(w => w.Value.Title.Length > 0))
+            {
+                if (GetExePath(pid) is not string path) continue;
+                string exe = Path.GetFileName(path);
+                result.TryAdd(exe, ObsWindow(title, cls, exe));
+            }
+            return result;
+        }
+
+        /// <summary>Whether the process still runs. OBS holding a handle keeps an exited process openable, so opening it proves nothing.</summary>
+        public static bool IsRunning(int pid)
+        {
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                return !process.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                return false;
+            }
+            catch
+            {
+                return true; // not allowed to look: keep capturing
+            }
+        }
+
+        private static string ObsWindow(string title, string cls, string exe) => $"{Encode(title)}:{Encode(cls)}:{Encode(exe)}";
 
         // OBS stores a window as "title:class:exe" and escapes these two characters inside each part.
         private static string Encode(string s) => s.Replace("#", "#22").Replace(":", "#3A");
@@ -164,10 +197,13 @@ namespace ScreenLoop.Backend.Windows.Audio
             return procs;
         }
 
-        /// <summary>For each process, the first top-level window OBS would accept (visible, titled, not a tool window).</summary>
-        private static Dictionary<int, (string Title, string Class)> SnapshotWindows()
+        /// <summary>
+        /// For each process, the first top-level window OBS would accept (visible, not a tool window),
+        /// a titled one if there is any. OBS itself does not need a title; naming an app does.
+        /// </summary>
+        private static Dictionary<int, (string Title, string Class)> SnapshotWindows(bool titledOnly = true)
         {
-            var windows = new Dictionary<int, (string, string)>();
+            var windows = new Dictionary<int, (string Title, string Class)>();
             var text = new StringBuilder(512);
             EnumWindows((hwnd, _) =>
             {
@@ -177,12 +213,13 @@ namespace ScreenLoop.Backend.Windows.Audio
                 if ((exStyle & WS_EX_TOOLWINDOW) != 0 || (style & WS_CHILD) != 0) return true;
 
                 GetWindowThreadProcessId(hwnd, out uint pid);
-                if (pid == 0 || windows.ContainsKey((int)pid)) return true;
+                bool known = windows.TryGetValue((int)pid, out var seen);
+                if (pid == 0 || (known && seen.Title.Length > 0)) return true;
 
                 text.Clear();
                 GetWindowTextW(hwnd, text, text.Capacity);
                 string title = text.ToString();
-                if (title.Length == 0) return true;
+                if (title.Length == 0 && (titledOnly || known)) return true;
 
                 text.Clear();
                 GetClassNameW(hwnd, text, text.Capacity);
@@ -197,24 +234,11 @@ namespace ScreenLoop.Backend.Windows.Audio
         {
             try
             {
-                IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
-                if (h != IntPtr.Zero)
+                if (GetExePath(pid) is string path)
                 {
-                    try
-                    {
-                        var path = new StringBuilder(1024);
-                        int size = path.Capacity;
-                        if (QueryFullProcessImageNameW(h, 0, path, ref size))
-                        {
-                            var info = FileVersionInfo.GetVersionInfo(path.ToString());
-                            string? name = string.IsNullOrWhiteSpace(info.ProductName) ? info.FileDescription : info.ProductName;
-                            if (!string.IsNullOrWhiteSpace(name)) return name.Trim();
-                        }
-                    }
-                    finally
-                    {
-                        CloseHandle(h);
-                    }
+                    var info = FileVersionInfo.GetVersionInfo(path);
+                    string? name = string.IsNullOrWhiteSpace(info.ProductName) ? info.FileDescription : info.ProductName;
+                    if (!string.IsNullOrWhiteSpace(name)) return name.Trim();
                 }
             }
             catch
@@ -222,6 +246,22 @@ namespace ScreenLoop.Backend.Windows.Audio
                 // Fall through to the exe name.
             }
             return Path.GetFileNameWithoutExtension(exe);
+        }
+
+        private static string? GetExePath(int pid)
+        {
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return null;
+            try
+            {
+                var path = new StringBuilder(1024);
+                int size = path.Capacity;
+                return QueryFullProcessImageNameW(h, 0, path, ref size) ? path.ToString() : null;
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
         }
 
         #region Win32

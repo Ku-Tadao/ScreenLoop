@@ -1,4 +1,4 @@
-import { createContext, ReactNode, useCallback, useEffect } from 'react';
+import { ReactNode, useCallback, useEffect } from 'react';
 import {
   isShowModalMessage,
   isStorageWarningMessage,
@@ -12,8 +12,6 @@ import GenericModal from '../Components/GenericModal';
 import ConfirmationModal from '../Components/ConfirmationModal';
 import RecoveryModal from '../Components/RecoveryModal';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
-
-const GeneralMessagesContext = createContext<undefined>(undefined);
 
 export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
   const { openModal, closeModal } = useModal();
@@ -35,6 +33,14 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
 
   const openStorageWarningModal = useCallback(
     (warningData: StorageWarningMessage) => {
+      const answer = (confirmed: boolean) =>
+        sendMessageToBackend('StorageWarningConfirm', {
+          warningId: warningData.warningId,
+          confirmed,
+          action: warningData.action,
+          actionData: warningData.actionData,
+        });
+
       openModal(
         <ConfirmationModal
           title={warningData.title}
@@ -42,24 +48,16 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
           confirmText={warningData.confirmText}
           cancelText={warningData.cancelText}
           onConfirm={() => {
-            sendMessageToBackend('StorageWarningConfirm', {
-              warningId: warningData.warningId,
-              confirmed: true,
-              action: warningData.action,
-              actionData: warningData.actionData,
-            });
+            answer(true);
             closeModal();
           }}
           onCancel={() => {
-            sendMessageToBackend('StorageWarningConfirm', {
-              warningId: warningData.warningId,
-              confirmed: false,
-              action: warningData.action,
-              actionData: warningData.actionData,
-            });
+            answer(false);
             closeModal();
           }}
         />,
+        // The backend keeps the import or folder change pending until it gets an answer.
+        { onDismiss: () => answer(false) },
       );
     },
     [closeModal, openModal],
@@ -86,7 +84,5 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('websocket-message', handleWebSocketMessage as EventListener);
   }, [openGenericModal, openRecoveryPromptModal, openStorageWarningModal]);
 
-  return (
-    <GeneralMessagesContext.Provider value={undefined}>{children}</GeneralMessagesContext.Provider>
-  );
+  return children;
 }

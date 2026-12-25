@@ -88,7 +88,86 @@ namespace ScreenLoop.Backend.Windows.Storage
             }
         }
 
+        public static string FolderUnavailableMessage
+        {
+            get
+            {
+                string[] folders = [Settings.Instance.ContentFolder, FolderNames.CacheFolder];
+                string missing = string.Join(" and ", folders.Where(folder => !Directory.Exists(folder)).DefaultIfEmpty(folders[0]));
+                return $"ScreenLoop can't reach {missing}. Reconnect the drive, or choose another place under Storage in Settings. Nothing is recorded until then.";
+            }
+        }
+
+        /// <summary>
+        /// Completes once the content and cache folders exist. Their drive can be unplugged, or appear
+        /// only after ScreenLoop has started with Windows.
+        /// </summary>
+        public static async Task WaitForFolders()
+        {
+            for (bool reported = false; ; reported = true)
+            {
+                try
+                {
+                    // Read again every time: the user can choose another folder meanwhile.
+                    Directory.CreateDirectory(Settings.Instance.ContentFolder);
+                    Directory.CreateDirectory(FolderNames.CacheFolder);
+                    if (reported) Log.Information("Content folder is available again");
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (!reported) Log.Warning($"Content folder is not available, waiting for it: {ex.Message}");
+                }
+                await Task.Delay(5000);
+            }
+        }
+
+        /// <summary>
+        /// Deletes clips, imports and compressions that were unfinished when ScreenLoop last closed.
+        /// The library does not show them, but they count towards the storage limit.
+        /// </summary>
+        public static void DeleteLeftoverWorkFiles()
+        {
+            DateTime started = System.Diagnostics.Process.GetCurrentProcess().StartTime;
+            foreach (Content.ContentType type in Enum.GetValues<Content.ContentType>())
+            {
+                string folder = FolderNames.GetVideoFolderPath(Settings.Instance.ContentFolder, type);
+                if (!Directory.Exists(folder)) continue;
+
+                foreach (string file in Directory.EnumerateFiles(folder, "*.partial", new EnumerationOptions { RecurseSubdirectories = true }))
+                {
+                    try
+                    {
+                        // A newer one belongs to a job that is running now. Not the write time: a copy keeps the one of its source.
+                        if (File.GetCreationTime(file) >= started) continue;
+                        File.Delete(file);
+                        Log.Information($"Deleted unfinished file: {PathUtils.Normalize(file)}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Could not delete unfinished file {PathUtils.Normalize(file)}: {ex.Message}");
+                    }
+                }
+            }
+        }
+
+        private static readonly SemaphoreSlim CleanupLock = new(1, 1);
+
         public static async Task EnsureStorageBelowLimit()
+        {
+            // Two cleanups at once would both free the full amount and delete twice as much as needed.
+            await CleanupLock.WaitAsync();
+            try
+            {
+                await EnsureStorageBelowLimitCore();
+            }
+            finally
+            {
+                CleanupLock.Release();
+            }
+        }
+
+        private static async Task EnsureStorageBelowLimitCore()
         {
             Log.Information("Starting storage limit check");
             long storageLimit = Settings.Instance.StorageLimit; // This is in GB
@@ -173,6 +252,10 @@ namespace ScreenLoop.Backend.Windows.Storage
                 if (freedSpaceBytes >= spaceToFreeBytes)
                     break;
 
+                // A cleanup can take minutes; the user may have marked it as a favorite meanwhile.
+                if (AppState.Instance.Content.Any(c => c.FilePath == candidate.Content.FilePath && c.IsFavorite))
+                    continue;
+
                 FileInfo file = candidate.File;
                 string fileFullName = PathUtils.Normalize(file.FullName);
                 long fileSize = file.Length;
@@ -181,9 +264,8 @@ namespace ScreenLoop.Backend.Windows.Storage
                 try
                 {
                     Log.Information($"Auto-manage deleting {candidate.Content.Type} file: {fileFullName} ({fileSizeMB:F2} MB)");
-                    // Skip the per-file frontend push: DeleteContent re-reads every metadata
-                    // file on the disk each time, so a large cleanup would rescan the library
-                    // once per deleted file. One reload after the loop is enough.
+                    // Without the per-file reload, which reads every metadata file again. One after
+                    // the loop is enough.
                     await ContentService.DeleteContent(fileFullName, candidate.Content.Type, sendToFrontend: false);
 
                     // DeleteContent reports user-facing errors internally, so verify the

@@ -38,6 +38,7 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
   const { updateInfo } = useUpdate();
   const { obsDownloadProgress } = useObsDownload();
   const { imports } = useImports();
+  const { clippingProgress } = useClipping();
   const { isConnected } = useWebSocketContext();
   const [buttonCooldown, setButtonCooldown] = useState(false);
 
@@ -51,19 +52,18 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
     );
   }, [settings.menuItems, appState.content]);
 
-  const hasUnavailableDevices = () => {
-    const unavailableInput = settings.inputDevices.some(
-      (deviceSetting: { id: string }) =>
-        deviceSetting.id !== 'default' &&
-        !appState.inputDevices.some((d) => d.id === deviceSetting.id),
-    );
-    const unavailableOutput = settings.outputDevices.some(
-      (deviceSetting: { id: string }) =>
-        deviceSetting.id !== 'default' &&
-        !appState.outputDevices.some((d) => d.id === deviceSetting.id),
-    );
-    return unavailableInput || unavailableOutput;
-  };
+  const unavailableDevices = [
+    ...settings.inputDevices.filter(
+      ({ id }) => id !== 'default' && !appState.inputDevices.some((d) => d.id === id),
+    ),
+    ...settings.outputDevices.filter(
+      ({ id }) => id !== 'default' && !appState.outputDevices.some((d) => d.id === id),
+    ),
+  ];
+
+  const isRecording = Boolean(recording || preRecording);
+
+  const isFinishing = recording?.endTime != null;
 
   const rawStoragePercent =
     settings.storageLimit > 0
@@ -75,7 +75,7 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
     rawStoragePercent > 0 ? Math.max(1, Math.min(100, rawStoragePercent)) : 0;
 
   return (
-    <aside className="app-sidebar h-full flex flex-col border-r border-screen-line/60">
+    <aside className="app-sidebar h-full flex flex-col">
       <div className="flex shrink-0 items-center gap-3 px-5 py-6">
         <img className="brand-mark" src={appIcon} alt="" />
         <div className="min-w-0">
@@ -136,24 +136,36 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
       </nav>
 
       {/* Status Cards */}
-      <div className="min-h-0 grow overflow-x-hidden overflow-y-auto overscroll-contain">
-        <div className="space-y-2 p-2">
-          <div className="sidebar-storage rounded-lg p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.1em] text-screen-muted">
-                Storage
-              </span>
-              <span className="text-[11px] font-medium tabular-nums text-base-content">
-                {storagePercent}%
-              </span>
+      <div className="min-h-0 grow overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
+        {/* The scrollbar sits in the right padding, so the cards keep their width when it appears. */}
+        <div className="space-y-2 py-1 pl-3 pr-0.5">
+          <div className="sidebar-card">
+            <div className="mb-2 flex items-center justify-between text-xs font-medium">
+              <span className="text-screen-muted">Storage</span>
+              <span className="tabular-nums">{storagePercent}%</span>
             </div>
             <div className="storage-bar">
               <div style={{ width: `${storageBarPercent}%` }} />
             </div>
             <p className="mt-2 text-xs text-screen-muted tabular-nums">
-              {appState.currentFolderSizeGb.toFixed(1)} GB / {settings.storageLimit} GB
+              {appState.currentFolderSizeGb.toFixed(1)} of {settings.storageLimit} GB used
             </p>
           </div>
+          <AnimatePresence>
+            {isRecording && !isFinishing && (
+              <AnimatedCard key="recording-card">
+                <RecordingCard recording={recording} preRecording={preRecording} />
+              </AnimatedCard>
+            )}
+          </AnimatePresence>
+
+          <AnimatePresence>
+            {Object.values(clippingProgress).map((clipping) => (
+              <AnimatedCard key={clipping.id}>
+                <ClippingCard clipping={clipping} />
+              </AnimatedCard>
+            ))}
+          </AnimatePresence>
           <AnimatePresence>
             {updateInfo && (
               <AnimatedCard key="update-card">
@@ -172,69 +184,52 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
 
           {/* Show warning if there are unavailable audio devices */}
           <AnimatePresence>
-            {hasUnavailableDevices() && (
+            {unavailableDevices.length > 0 && (
               <AnimatedCard key="unavailable-device-card">
-                <UnavailableDeviceCard />
+                <UnavailableDeviceCard
+                  names={unavailableDevices.map(({ name }) => name)}
+                  onOpenSettings={() => onSelectMenu('Settings')}
+                />
               </AnimatedCard>
             )}
-          </AnimatePresence>
-
-          <AnimatePresence>
-            {(preRecording || (recording && recording.endTime == null)) && (
-              <AnimatedCard key="recording-card">
-                <RecordingCard recording={recording} preRecording={preRecording} />
-              </AnimatedCard>
-            )}
-          </AnimatePresence>
-
-          <AnimatePresence>
-            {Object.values(useClipping().clippingProgress).map((clipping) => (
-              <AnimatedCard key={clipping.id}>
-                <ClippingCard clipping={clipping} />
-              </AnimatedCard>
-            ))}
           </AnimatePresence>
         </div>
       </div>
 
       {/* OBS Loading Section */}
       {!hasLoadedObs && (
-        <div className="mb-4 flex shrink-0 flex-col items-center px-4">
+        <div className="shrink-0 px-6 pt-3 text-xs text-screen-muted" role="status">
           {obsDownloadProgress !== null && obsDownloadProgress < 100 ? (
             <>
-              <p className="text-center text-sm text-gray-300 mb-2">Downloading OBS</p>
-              <div className="storage-bar w-full">
+              <div className="mb-2 flex justify-between">
+                <span>Downloading OBS</span>
+                <span className="tabular-nums">{obsDownloadProgress}%</span>
+              </div>
+              <div className="storage-bar">
                 <div style={{ width: `${obsDownloadProgress}%` }}></div>
               </div>
-              <p className="text-gray-500 text-xs mt-1">{obsDownloadProgress}%</p>
             </>
           ) : (
-            <>
-              <div className="loading loading-infinity w-9 text-primary"></div>
-              <p className="mt-1 text-center text-xs text-screen-muted">Starting OBS</p>
-            </>
+            <span className="flex items-center gap-2">
+              <span className="loading loading-spinner h-3.5 w-3.5 text-primary"></span>
+              Starting OBS
+            </span>
           )}
         </div>
       )}
 
       <button
-        className={`capture-toggle shrink-0 ${appState.recording || appState.preRecording ? 'is-recording' : ''}`}
-        disabled={
-          buttonCooldown ||
-          !isConnected ||
-          !appState.hasLoadedObs ||
-          (appState.recording && recording && recording.endTime !== null)
-        }
+        type="button"
+        className={`capture-toggle shrink-0 ${isRecording ? 'is-recording' : ''}`}
+        disabled={buttonCooldown || !isConnected || !hasLoadedObs || isFinishing}
         title={!isConnected ? 'Waiting for the ScreenLoop backend to reconnect' : undefined}
         onClick={() => {
           setButtonCooldown(true);
           setTimeout(() => setButtonCooldown(false), 1000);
-          sendMessageToBackend(
-            appState.recording || appState.preRecording ? 'StopRecording' : 'StartRecording',
-          );
+          sendMessageToBackend(isRecording ? 'StopRecording' : 'StartRecording');
         }}
       >
-        {appState.recording || appState.preRecording ? 'Stop Recording' : 'Start Capture'}
+        {isRecording ? 'Stop recording' : 'Start recording'}
       </button>
     </aside>
   );

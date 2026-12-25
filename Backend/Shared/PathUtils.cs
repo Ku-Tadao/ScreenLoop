@@ -29,5 +29,20 @@ namespace ScreenLoop.Backend.Shared
         {
             return Normalize(Path.Combine(path1, path2, path3, path4));
         }
+
+        /// <summary>
+        /// Replaces a file so that a crash or power loss leaves either the old or the new content.
+        /// The flush matters: without it the rename can reach the disk before the data does.
+        /// </summary>
+        public static void WriteAllTextAtomic(string path, string text)
+        {
+            string tempPath = path + ".tmp";
+            using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                stream.Write(System.Text.Encoding.UTF8.GetBytes(text));
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, path, overwrite: true);
+        }
     }
 }

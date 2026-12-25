@@ -1,27 +1,16 @@
-import React, { ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { motion } from 'framer-motion';
 
-interface AnimatedCardProps {
-  children: ReactNode;
-}
-
-const AnimatedCard: React.FC<AnimatedCardProps> = ({ children }) => {
+export default function AnimatedCard({ children }: { children: ReactNode }) {
   return (
     <motion.div
-      initial={{ opacity: 0, y: 50 }}
+      initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: 50 }}
-      transition={{
-        type: 'spring',
-        stiffness: 500,
-        damping: 30,
-        mass: 1,
-      }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: 0.16 }}
       className="w-full"
     >
       {children}
     </motion.div>
   );
-};
-
-export default AnimatedCard;
+}

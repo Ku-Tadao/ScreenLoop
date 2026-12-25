@@ -5,9 +5,7 @@ type ButtonVariant =
   | 'ghost' // Minimal/transparent
   | 'nav' // Navigation button - like primary but for nav menus
   | 'menu' // Dropdown menu item - opacity hover (default white)
-  | 'menuPrimary' // Dropdown menu item - primary color with opacity hover
   | 'menuDanger' // Dropdown menu item - error/delete style
-  | 'menuPurple' // Dropdown menu item - purple/highlight style
   | 'danger' // Standalone danger button
   | 'success'; // Positive action button (recover, confirm positive)
 
@@ -26,13 +24,10 @@ const variantStyles: Record<ButtonVariant, string> = {
     'btn btn-secondary border-base-400 hover:border-base-400 hover:text-primary hover:border-opacity-75 text-gray-300',
   ghost: 'btn btn-ghost text-gray-300 hover:bg-white/10',
   nav: 'btn btn-ghost w-full justify-start',
-  menu: 'flex w-full items-center gap-2 px-4 py-3 text-white hover:bg-white/10 active:bg-white/20 rounded-lg transition-all duration-200 hover:pl-5 outline-none',
-  menuPrimary:
-    'flex w-full items-center gap-2 px-4 py-3 text-primary hover:bg-primary/10 active:bg-primary/20 rounded-lg transition-all duration-200 hover:pl-5 outline-none',
+  menu: 'flex w-full items-center gap-2 px-4 py-3 text-base-content hover:bg-white/10 active:bg-white/20 rounded-lg transition-colors outline-none',
   menuDanger:
-    'flex w-full items-center gap-2 px-4 py-3 text-error hover:bg-error/10 active:bg-error/20 rounded-lg transition-all duration-200 hover:pl-5 outline-none',
-  menuPurple:
-    'flex w-full items-center gap-2 px-4 py-3 text-purple-400 hover:bg-purple-500/10 active:bg-purple-500/20 rounded-lg transition-all duration-200 hover:pl-5 outline-none',
+    'flex w-full items-center gap-2 px-4 py-3 text-error hover:bg-error/10 active:bg-error/20 rounded-lg transition-colors outline-none',
+
   danger: 'btn btn-ghost bg-error/20 hover:bg-error/10 text-error border-error',
   success: 'btn btn-ghost bg-primary/20 hover:bg-primary/10 text-primary border-primary',
 };

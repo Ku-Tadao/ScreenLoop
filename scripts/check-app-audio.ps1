@@ -1,15 +1,17 @@
 $ErrorActionPreference = 'Stop'
-# Compile the real per-app audio resolver in isolation; no app startup, no audio devices.
+# Compile the real per-app audio resolver and OBS log filter in isolation; no app startup, no audio devices.
 $checkDir = Join-Path ([IO.Path]::GetTempPath()) ('screenloop-app-audio-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $checkDir | Out-Null
 $sourcePath = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot '../Backend/Windows/Audio/AppAudioResolver.cs'))
+$filterPath = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot '../Backend/Recorder/LogRepeatFilter.cs'))
 @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
-  <ItemGroup><Compile Include="$sourcePath" Link="AppAudioResolver.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="$sourcePath" Link="AppAudioResolver.cs" /><Compile Include="$filterPath" Link="LogRepeatFilter.cs" /></ItemGroup>
 </Project>
 "@ | Set-Content (Join-Path $checkDir 'Check.csproj')
 @'
+using ScreenLoop.Backend.Recorder;
 using ScreenLoop.Backend.Windows.Audio;
 
 const int Own = 900;
@@ -65,6 +67,26 @@ Check("an already captured exe is not captured again", [20], [20], ["APP.EXE"], 
 
 var (_, settled) = AppAudioResolver.Resolve([30, 20], new HashSet<int> { 30, 20 }, procs, new HashSet<int> { 20 }, [], [], Own);
 if (settled.Contains(30) || !settled.Contains(20)) throw new Exception("windowless apps must stay unsettled so they are retried");
+
+void Expect(string what, bool want, bool got) { if (want != got) throw new Exception($"{what}: expected {want}"); }
+Expect("an app hidden in the tray keeps its source", true, AppAudioResolver.ShouldCapture(true, null, hooked: true, hasWindow: false));
+Expect("a closed app loses its source", false, AppAudioResolver.ShouldCapture(true, null, hooked: false, hasWindow: false));
+Expect("an app that is back gets its source again", true, AppAudioResolver.ShouldCapture(false, null, hooked: false, hasWindow: true));
+Expect("a source that has not hooked yet is left alone", true, AppAudioResolver.ShouldCapture(true, null, hooked: false, hasWindow: true));
+Expect("a source by pid stays while its process runs", true, AppAudioResolver.ShouldCapture(true, true, hooked: false, hasWindow: false));
+Expect("a source by pid goes with its process", false, AppAudioResolver.ShouldCapture(true, false, hooked: false, hasWindow: true));
+Expect("a running pid alone never brings a source back", false, AppAudioResolver.ShouldCapture(false, true, hooked: false, hasWindow: true));
+
+var filter = new LogRepeatFilter();
+var now = DateTime.UnixEpoch;
+int logged = 0;
+for (int i = 0; i < 20000; i++, now = now.AddSeconds(3)) // two sources retrying, interleaved
+    foreach (string line in new[] { "retry a", "retry b" })
+        if (filter.Filter(line, now) != null) logged++;
+if (logged != 2 * (50 + 20)) throw new Exception($"repeated lines: {logged} of 40000 logged");
+Expect("another line still gets through", true, filter.Filter("new", now) == "new");
+Expect("a line that was quiet for a while starts over", true, filter.Filter("retry a", now.AddHours(1)) == "retry a");
+
 Console.WriteLine("app audio resolver checks passed");
 '@ | Set-Content (Join-Path $checkDir 'Program.cs')
 try {

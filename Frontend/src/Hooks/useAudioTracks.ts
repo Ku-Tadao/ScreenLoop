@@ -46,6 +46,8 @@ interface AudioTrackData {
 const LOOKAHEAD_SECONDS = 2;
 const CHUNK_SIZE = 2 * 1024 * 1024;
 const SAMPLES_PER_BATCH = 100;
+// Audio this far from the picture is noticeable, so it is worth the short gap a resync costs.
+const MAX_DRIFT_SECONDS = 0.15;
 
 function makeMp4BoxBuffer(data: ArrayBuffer, fileStart: number): MP4BoxBuffer {
   return MP4BoxBuffer.fromArrayBuffer(data, fileStart);
@@ -236,7 +238,8 @@ export function useAudioTracks(
       source.connect(td.gainNode);
 
       const startAt = Math.max(playAt, now);
-      const offsetInBuffer = startAt > playAt ? startAt - playAt : 0;
+      // The offset counts buffer time, which passes `rate` times as fast as the context clock.
+      const offsetInBuffer = (startAt - playAt) * rate;
       try {
         source.start(startAt, offsetInBuffer);
       } catch {
@@ -278,7 +281,7 @@ export function useAudioTracks(
         let target: AudioTrackData | null = null;
         let minAhead = LOOKAHEAD_SECONDS;
         for (const td of trackDataRef.current.values()) {
-          if (td.cursor >= td.sampleCount) continue;
+          if (td.cursor >= td.sampleCount || td.decoder.state === 'closed') continue;
           const nextCtsSec = td.cts[td.cursor] / td.timescale - td.primingMicros / 1_000_000;
           const ahead = (nextCtsSec - playhead) / rate;
           if (ahead >= LOOKAHEAD_SECONDS) continue;
@@ -594,19 +597,31 @@ export function useAudioTracks(
           scheduledSources: new Set(),
         };
 
-        const decoder = new AudioDecoder({
-          output: (d) => onDecoderOutput(td, d),
-          error: (e) => console.warn(`[useAudioTracks] decoder error track ${i}`, e),
-        });
+        let failures = 0;
+        const openDecoder = () => {
+          td.decoder = new AudioDecoder({
+            output: (d) => {
+              failures = 0;
+              onDecoderOutput(td, d);
+            },
+            error: (e) => {
+              console.warn(`[useAudioTracks] decoder error track ${i}`, e);
+              // An error closes the decoder for good. Without a new one, a single damaged
+              // packet silences the track until the video is opened again. Some formats pass
+              // isConfigSupported but never decode, so stop when nothing comes out.
+              if (++failures <= 5 && trackDataRef.current.get(i) === td) openDecoder();
+            },
+          });
+          td.decoder.configure(decoderConfig);
+        };
         try {
-          decoder.configure(decoderConfig);
+          openDecoder();
         } catch (err) {
           console.warn(`[useAudioTracks] decoder.configure failed track ${i}`, err);
-          decoder.close();
+          td.decoder.close();
           gain.disconnect();
           continue;
         }
-        td.decoder = decoder;
 
         trackDataRef.current.set(i, td);
         displayTracks.push({ index: i, name });
@@ -732,6 +747,17 @@ export function useAudioTracks(
     };
 
     const onTimeUpdate = () => {
+      const ctx = audioCtxRef.current;
+      if (ctx && playbackActiveRef.current) {
+        // Sources are scheduled from one anchor on the context clock. If that clock stalls (output
+        // device change, suspended context) or drifts, no media event reports it.
+        const audioTime =
+          (ctx.currentTime - audioStartCtxTimeRef.current) * playbackRateRef.current;
+        if (Math.abs(audioTime - vid.currentTime) > MAX_DRIFT_SECONDS) {
+          void onPlay();
+          return;
+        }
+      }
       pumpDecoders();
     };
 

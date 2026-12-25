@@ -8,6 +8,7 @@ using ScreenLoop.Backend.Windows.Display;
 using ScreenLoop.Backend.Windows.Input;
 using Serilog;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace ScreenLoop.Backend.Services
@@ -43,9 +44,7 @@ namespace ScreenLoop.Backend.Services
                         WriteIndented = true
                     });
 
-                    string tempPath = SettingsFilePath + ".tmp";
-                    File.WriteAllText(tempPath, json);
-                    File.Move(tempPath, SettingsFilePath, overwrite: true);
+                    PathUtils.WriteAllTextAtomic(SettingsFilePath, json);
                 }
                 Log.Information($"Settings saved to {SettingsFilePath}");
             }
@@ -196,7 +195,9 @@ namespace ScreenLoop.Backend.Services
 
                 // CreateBookmark only fires in Session/Hybrid mode, and RecordingMode is
                 // pinned to Buffer above, so the keybind can never fire. Drop it rather than
-                // offer a binding that silently does nothing.
+                // offer a binding that silently does nothing. Without it no recording can get a
+                // manual bookmark, and DiscardSessionsWithoutBookmarks would delete all of them.
+                Settings.Instance.DiscardSessionsWithoutBookmarks = false;
                 Settings.Instance.Keybindings.RemoveAll(k => k.Action == KeybindAction.CreateBookmark);
 
                 AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
@@ -207,13 +208,17 @@ namespace ScreenLoop.Backend.Services
 
                 Log.Information("Settings loaded from {0}", SettingsFilePath);
 
-                Settings.Instance.EndBulkUpdateAndSaveSettings();
+                // Program saves right after this; saving is refused until it has the loaded settings.
+                Settings.Instance._isBulkUpdating = false;
                 return true;
             }
             catch (Exception ex)
             {
                 Settings.Instance._isBulkUpdating = false;
-                Log.Error($"Failed to load settings: {ex.Message}");
+                Log.Error(ex, "Failed to load settings; starting with defaults. The unreadable file is kept as settings.json.corrupt");
+                // The defaults are saved over the file next, which would destroy the user's settings.
+                try { File.Copy(SettingsFilePath, SettingsFilePath + ".corrupt", overwrite: true); }
+                catch (Exception copyEx) { Log.Error(copyEx, "Could not keep a copy of the unreadable settings"); }
                 return false;
             }
         }
@@ -228,8 +233,13 @@ namespace ScreenLoop.Backend.Services
                     Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
                 };
 
-                // Deserialize the settings from the parameters
-                var updatedSettings = JsonSerializer.Deserialize<Settings>(settingsElement.GetRawText(), options);
+                // The UI sends only what the user changed; everything else keeps its current value.
+                JsonObject merged = JsonSerializer.SerializeToNode(Settings.Instance, options)!.AsObject();
+                foreach (JsonProperty change in settingsElement.EnumerateObject())
+                {
+                    merged[change.Name] = JsonNode.Parse(change.Value.GetRawText());
+                }
+                var updatedSettings = merged.Deserialize<Settings>(options);
 
                 if (updatedSettings != null)
                 {
@@ -238,8 +248,9 @@ namespace ScreenLoop.Backend.Services
             }
             catch (Exception ex)
             {
-                Settings.Instance._isBulkUpdating = false;
-                Log.Error($"Failed to update settings: {ex.Message}");
+                Log.Error(ex, "Failed to update settings");
+                // Some of the changes may be applied already: save those, and show the UI what is in effect.
+                Settings.Instance.EndBulkUpdateAndSaveSettings();
             }
         }
 
@@ -247,7 +258,6 @@ namespace ScreenLoop.Backend.Services
         {
             var settings = Settings.Instance;
             bool hasChanges = false;
-            bool contentFolderChanged = false;
 
             // Begin bulk update to suppress multiple state updates
             settings.BeginBulkUpdate();
@@ -261,16 +271,10 @@ namespace ScreenLoop.Backend.Services
             }
 
             // Update ClipEncoder
-            bool hasAutoSelectedClipCodec = false;
             if (settings.ClipEncoder != updatedSettings.ClipEncoder)
             {
                 Log.Information($"ClipEncoder changed from '{settings.ClipEncoder}' to '{updatedSettings.ClipEncoder}'");
                 settings.ClipEncoder = updatedSettings.ClipEncoder;
-
-                Log.Information($"Automatically changing ClipCodec to 'h264' due to ClipEncoder change");
-                settings.ClipCodec = "h264";
-                hasAutoSelectedClipCodec = true;
-
                 hasChanges = true;
             }
 
@@ -299,7 +303,7 @@ namespace ScreenLoop.Backend.Services
             }
 
             // Update ClipCodec
-            if (settings.ClipCodec != updatedSettings.ClipCodec && !hasAutoSelectedClipCodec)
+            if (settings.ClipCodec != updatedSettings.ClipCodec)
             {
                 Log.Information($"ClipCodec changed from '{settings.ClipCodec}' to '{updatedSettings.ClipCodec}'");
                 settings.ClipCodec = updatedSettings.ClipCodec;
@@ -379,6 +383,7 @@ namespace ScreenLoop.Backend.Services
             updatedSettings.ShowGameBackground = false;
             updatedSettings.EnableAi = false;
             updatedSettings.AutoGenerateHighlights = false;
+            updatedSettings.DiscardSessionsWithoutBookmarks = false;
             updatedSettings.Keybindings?.RemoveAll(k => k.Action == KeybindAction.CreateBookmark);
 
             // Update ShowGameBackground
@@ -476,31 +481,7 @@ namespace ScreenLoop.Backend.Services
                 }
             }
 
-            // Update ContentFolder
-            if (settings.ContentFolder != updatedSettings.ContentFolder)
-            {
-                Log.Information($"ContentFolder changed from '{settings.ContentFolder}' to '{updatedSettings.ContentFolder}'");
-
-                // Check if the new folder would exceed storage limit
-                bool shouldProceed = await StorageWarningService.CheckContentFolderChange(updatedSettings.ContentFolder);
-                if (shouldProceed)
-                {
-                    settings.ContentFolder = updatedSettings.ContentFolder;
-                    contentFolderChanged = true;
-                    hasChanges = true;
-                }
-                // If not proceeding, a warning modal was sent to the frontend
-            }
-
-            // Update CacheFolder
-            string? oldCacheFolder = null;
-            if (settings.CacheFolder != updatedSettings.CacheFolder)
-            {
-                Log.Information($"CacheFolder changed from '{settings.CacheFolder}' to '{updatedSettings.CacheFolder}'");
-                oldCacheFolder = settings.CacheFolder;
-                settings.CacheFolder = updatedSettings.CacheFolder;
-                hasChanges = true;
-            }
+            // ContentFolder and CacheFolder change only through SetVideoLocation and SetCacheLocation.
 
             // Update RecordingMode
             if (settings.RecordingMode != updatedSettings.RecordingMode)
@@ -814,9 +795,9 @@ namespace ScreenLoop.Backend.Services
             }
 
             // Update Keybindings
-            // Compare before assigning: the frontend sends the full settings object on every
-            // change, so treating keybindings as always-changed would save settings, rebroadcast
-            // them, and re-register the global hotkeys on each unrelated update.
+            // Compare before assigning: updatedSettings holds every setting, so treating
+            // keybindings as always-changed would save settings, rebroadcast them, and
+            // re-register the global hotkeys on each unrelated update.
             if (updatedSettings.Keybindings != null &&
                 !KeybindingsEqual(settings.Keybindings, updatedSettings.Keybindings))
             {
@@ -831,19 +812,6 @@ namespace ScreenLoop.Backend.Services
             {
                 Log.Information("Settings updated, saving changes");
                 settings.EndBulkUpdateAndSaveSettings();
-
-                // The cache path is editable as well as selectable via the folder dialog.
-                // Keep both paths behaviorally equivalent so typing a path does not make
-                // all existing metadata/thumbnails disappear from the UI.
-                if (oldCacheFolder != null)
-                {
-                    await MigrateCacheFolder(oldCacheFolder, settings.CacheFolder);
-                }
-
-                if (contentFolderChanged)
-                {
-                    await LoadContentFromFolderIntoState();
-                }
 
                 if (relaunchElevated)
                 {
@@ -891,7 +859,37 @@ namespace ScreenLoop.Backend.Services
             return true;
         }
 
-        public static async Task LoadContentFromFolderIntoState(bool sendToFrontend = true)
+        private static readonly SemaphoreSlim LoadContentLock = new(1, 1);
+        private static readonly TaskCompletionSource FirstContentLoad = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Completes once the library was read for the first time after startup.</summary>
+        public static Task ContentLoaded => FirstContentLoad.Task;
+
+        /// <summary>
+        /// Reads the library from disk. Runs off the caller's thread, since a cold disk takes seconds,
+        /// and one load at a time, so a slower earlier load cannot overwrite a newer result.
+        /// </summary>
+        public static Task LoadContentFromFolderIntoState(bool sendToFrontend = true) => Task.Run(async () =>
+        {
+            await LoadContentLock.WaitAsync();
+            try
+            {
+                // A rename or favorite saved during the load may be missing from it, so read again.
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    int edits = ContentService.MetadataEdits;
+                    await LoadContent(sendToFrontend);
+                    if (edits == ContentService.MetadataEdits) break;
+                }
+            }
+            finally
+            {
+                LoadContentLock.Release();
+                FirstContentLoad.TrySetResult();
+            }
+        });
+
+        private static async Task LoadContent(bool sendToFrontend)
         {
             var contentTypes = Enum.GetValues(typeof(Content.ContentType)).Cast<Content.ContentType>().ToArray();
             var content = new List<Content>();
@@ -917,7 +915,7 @@ namespace ScreenLoop.Backend.Services
                         try
                         {
                             // Read and parse metadata
-                            var metadataContent = File.ReadAllText(serializedMetadataFilePath);
+                            var metadataContent = await ReadMetadataText(serializedMetadataFilePath);
                             var metadata = JsonSerializer.Deserialize<Content>(metadataContent);
 
                             if (metadata == null || !File.Exists(metadata.FilePath))
@@ -1033,6 +1031,23 @@ namespace ScreenLoop.Backend.Services
                     width = 1920;
                     height = 1080;
                     break;
+            }
+        }
+
+        private static async Task<string> ReadMetadataText(string filePath)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return await File.ReadAllTextAsync(filePath);
+                }
+                catch (Exception ex) when (attempt < 5 && ex is IOException or UnauthorizedAccessException)
+                {
+                    // Being replaced by a newer version right now. Giving up would drop the video
+                    // from the library until the next load.
+                    await Task.Delay(25);
+                }
             }
         }
 

@@ -11,8 +11,8 @@ namespace ScreenLoop.Backend.App
 {
     public static class UpdateService
     {
-        // Store the update information
-        public static UpdateInfo? LatestUpdateInfo { get; private set; } = null;
+        // The downloaded update that is ready to install. A failed later check leaves it alone.
+        private static UpdateInfo? LatestUpdateInfo;
         public static GithubSource Source = new GithubSource("https://github.com/Ku-Tadao/ScreenLoop", null, false);
         public static GithubSource BetaSource = new GithubSource("https://github.com/Ku-Tadao/ScreenLoop", null, true);
         public static UpdateManager UpdateManager { get; private set; } = new UpdateManager(Source);
@@ -34,11 +34,9 @@ namespace ScreenLoop.Backend.App
         public static async Task<bool> UpdateAppIfNecessary()
         {
             if (!await _checkLock.WaitAsync(0)) return false; // a check is already running
+            string? downloadingVersion = null;
             try
             {
-                Core.Models.AppState.Instance.IsCheckingForUpdates = true;
-                LatestUpdateInfo = null;
-
                 bool useBetaChannel = Core.Models.Settings.Instance.ReceiveBetaUpdates;
                 if (useBetaChannel)
                 {
@@ -54,71 +52,61 @@ namespace ScreenLoop.Backend.App
                 if (!UpdateManager.IsInstalled)
                 {
                     Log.Information("Skipping update check: app is not installed (running from dev/portable build)");
-                    Core.Models.AppState.Instance.IsCheckingForUpdates = false;
                     return false;
                 }
 
                 Log.Information("Checking if update is necessary");
-                UpdateInfo? newVersion = await UpdateManager.CheckForUpdatesAsync();
-
-                Core.Models.AppState.Instance.IsCheckingForUpdates = false;
+                UpdateInfo? newVersion;
+                Core.Models.AppState.Instance.IsCheckingForUpdates = true;
+                try
+                {
+                    newVersion = await UpdateManager.CheckForUpdatesAsync();
+                }
+                finally
+                {
+                    Core.Models.AppState.Instance.IsCheckingForUpdates = false;
+                }
 
                 if (newVersion == null)
                 {
                     Log.Information("No update available");
+                    LatestUpdateInfo = null;
                     return false;
                 }
 
-                // Store the update info for later use
-                LatestUpdateInfo = newVersion;
+                string targetVersion = newVersion.TargetFullRelease.Version.ToString();
 
                 // Already downloaded by an earlier check: don't download or announce it again.
-                if (newVersion.TargetFullRelease.Version.ToString() == _downloadedVersion)
+                if (targetVersion == LatestUpdateInfo?.TargetFullRelease.Version.ToString())
                 {
                     TryAutoInstall();
                     return true;
                 }
 
                 // Fetch latest release notes immediately so the UI has fresh data while showing the update
+                _releaseNotes = null;
                 _ = Task.Run(GetReleaseNotes);
 
-                // Get target version string
-                string targetVersion = newVersion.TargetFullRelease.Version.ToString();
-
-                // Notify frontend that update download is starting
-                await MessageService.SendFrontendMessage("UpdateProgress", new
-                {
-                    version = targetVersion,
-                    progress = 0,
-                    status = "downloading",
-                    message = $"Starting download of update to version {targetVersion}..."
-                });
+                downloadingVersion = targetVersion;
+                await SendUpdateProgressToFrontend(targetVersion, 0, "downloading", $"Starting download of update to version {targetVersion}...");
 
                 // Download and apply the update with progress reporting
                 Log.Information($"Installing update to version {targetVersion}");
                 await UpdateManager.DownloadUpdatesAsync(
                     newVersion,
-                    progress => { _ = SendUpdateProgressToFrontend(targetVersion, progress); }
+                    progress => { _ = SendDownloadProgress(targetVersion, progress); }
                 );
 
-                // Notify frontend that update is ready to install
-                await MessageService.SendFrontendMessage("UpdateProgress", new
-                {
-                    version = targetVersion,
-                    progress = 100,
-                    status = "ready",
-                    message = $"Update to version {targetVersion} is ready to install"
-                });
-
-                _downloadedVersion = targetVersion;
+                LatestUpdateInfo = newVersion;
+                await AnnounceReadyUpdate();
                 TryAutoInstall();
                 return true;
             }
             catch (Exception ex)
             {
-                LatestUpdateInfo = null;
                 Log.Error(ex, "Error during update check/installation");
-                Core.Models.AppState.Instance.IsCheckingForUpdates = false;
+                if (downloadingVersion != null)
+                    await SendUpdateProgressToFrontend(downloadingVersion, 0, "error", "The update could not be downloaded. ScreenLoop tries again within an hour.");
                 return false;
             }
             finally
@@ -127,17 +115,27 @@ namespace ScreenLoop.Backend.App
             }
         }
 
-        private static string? _downloadedVersion;
+        /// <summary>
+        /// Tells the UI about a downloaded update. Also sent on every new connection: an update that
+        /// finished while the window did not exist yet (start with Windows) would stay unnoticed.
+        /// </summary>
+        public static async Task AnnounceReadyUpdate()
+        {
+            if (LatestUpdateInfo?.TargetFullRelease.Version.ToString() is not { } version) return;
+            await SendUpdateProgressToFrontend(version, 100, "ready", $"Update to version {version} is ready to install");
+        }
+
+        private static bool IsRecordingSession =>
+            Core.Models.AppState.Instance.Recording != null
+            && Core.Models.Settings.Instance.RecordingMode != Core.Models.RecordingMode.Buffer;
 
         private static void TryAutoInstall()
         {
             if (!Core.Models.Settings.Instance.AutoInstallUpdates) return;
 
-            // A session recording or clip export would be cut off by the restart. The replay buffer
+            // A session recording, export or import would be cut off by the restart. The replay buffer
             // is not waited for: it always runs, and its unsaved footage is lost on any restart.
-            bool recordingSession = Core.Models.AppState.Instance.Recording != null
-                && Core.Models.Settings.Instance.RecordingMode != Core.Models.RecordingMode.Buffer;
-            if (recordingSession || Media.ClipService.IsBusy)
+            if (IsRecordingSession || Media.ClipService.IsBusy || Media.CompressionService.IsBusy || Media.ImportService.IsBusy)
             {
                 Log.Information("Auto-install: ScreenLoop is busy; trying again at the next update check");
                 return;
@@ -165,10 +163,12 @@ namespace ScreenLoop.Backend.App
             {
                 // Do not let OBS teardown block the updater. The updater exits this process once it
                 // starts, so a short cleanup attempt is enough before handing control to Velopack.
+                // A session recording gets the time OBS needs to finish writing its file.
+                var timeout = TimeSpan.FromSeconds(IsRecordingSession ? 30 : 3);
                 var shutdownTask = Task.Run(OBSService.Shutdown);
-                if (!shutdownTask.Wait(TimeSpan.FromSeconds(3)))
+                if (!shutdownTask.Wait(timeout))
                 {
-                    Log.Warning("OBS shutdown did not finish within 3 seconds; applying update anyway.");
+                    Log.Warning("OBS shutdown did not finish within {Seconds} seconds; applying update anyway.", timeout.TotalSeconds);
                 }
             }
             catch (Exception ex)
@@ -177,34 +177,27 @@ namespace ScreenLoop.Backend.App
             }
 
             Log.Information($"Restarting into update version {targetRelease.Version}");
-            UpdateManager.ApplyUpdatesAndRestart(targetRelease, Environment.GetCommandLineArgs().Skip(1).Union(extraArgs).ToArray());
-        }
-
-        // Helper method to send progress updates to the frontend
-        public static async Task SendUpdateProgressToFrontend(string version, int progress)
-        {
+            // Both describe how this run was started, not how the updated app should start.
+            var args = Environment.GetCommandLineArgs().Skip(1)
+                .Where(a => a != "--from-startup" && !a.StartsWith(ElevationService.RelaunchArg))
+                .Concat(extraArgs);
             try
             {
-                string status = progress < 100 ? "downloading" : "downloaded";
-                string message = progress < 100
-                    ? $"Downloading update: {progress}% complete"
-                    : "Download complete, preparing to install";
-
-                await MessageService.SendFrontendMessage("UpdateProgress", new
-                {
-                    version,
-                    progress,
-                    status,
-                    message
-                });
-
-                Log.Information($"Update progress: {progress}%");
+                UpdateManager.ApplyUpdatesAndRestart(targetRelease, args.ToArray());
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "Error sending update progress to frontend");
+                Log.Error(ex, "Could not start the updater");
+                _ = MessageService.ShowModal("Update failed", "The update could not be installed. Restart ScreenLoop to continue recording and try again.", "error");
             }
         }
+
+        private static Task SendDownloadProgress(string version, int progress) => progress < 100
+            ? SendUpdateProgressToFrontend(version, progress, "downloading", $"Downloading update: {progress}% complete")
+            : SendUpdateProgressToFrontend(version, progress, "downloaded", "Download complete, preparing to install");
+
+        private static Task SendUpdateProgressToFrontend(string version, int progress, string status, string message) =>
+            MessageService.SendFrontendMessage("UpdateProgress", new { version, progress, status, message });
 
         public static async Task<bool> ForceReinstallCurrentVersionAsync(CancellationToken ct = default)
         {
@@ -253,10 +246,9 @@ namespace ScreenLoop.Backend.App
 
                 await UpdateManager.DownloadUpdatesAsync(
                     updateInfo,
-                    progress => { _ = SendUpdateProgressToFrontend(targetVersion, progress); },
+                    progress => { _ = SendDownloadProgress(targetVersion, progress); },
                     ct);
 
-                LatestUpdateInfo = updateInfo;
 
                 Log.Information($"Applying force reinstall of {targetVersion}");
                 UpdateManager.ApplyUpdatesAndRestart(updateInfo.TargetFullRelease);
@@ -273,10 +265,23 @@ namespace ScreenLoop.Backend.App
             }
         }
 
+        // Kept for an hour so reconnects of the UI don't each cost a GitHub API request.
+        private sealed record CachedReleaseNotes(bool Beta, DateTime FetchedUtc, List<object> Notes);
+        private static CachedReleaseNotes? _releaseNotes;
+
         public static async Task GetReleaseNotes()
         {
             try
             {
+                // Check if beta releases should be included
+                bool includeBeta = Core.Models.Settings.Instance.ReceiveBetaUpdates;
+
+                if (_releaseNotes is { } cached && cached.Beta == includeBeta && DateTime.UtcNow - cached.FetchedUtc < CheckInterval)
+                {
+                    await MessageService.SendFrontendMessage("ReleaseNotes", new { releaseNotesList = cached.Notes });
+                    return;
+                }
+
                 Log.Information("Getting release notes from GitHub API");
 
                 // Get current version
@@ -317,10 +322,7 @@ namespace ScreenLoop.Backend.App
 
                 // Filter and process releases
                 var releaseNotesList = new List<object>();
-                // Check if beta releases should be included
-                bool includeBeta = Core.Models.Settings.Instance.ReceiveBetaUpdates;
 
-                // Process releases
                 foreach (var release in releases)
                 {
                     if (!includeBeta && release.Prerelease)
@@ -373,11 +375,8 @@ namespace ScreenLoop.Backend.App
                     }
                 }
 
-                // Send release notes to frontend
-                _ = MessageService.SendFrontendMessage("ReleaseNotes", new
-                {
-                    releaseNotesList
-                });
+                _releaseNotes = new(includeBeta, DateTime.UtcNow, releaseNotesList);
+                await MessageService.SendFrontendMessage("ReleaseNotes", new { releaseNotesList });
 
                 Log.Information($"Sent {releaseNotesList.Count} release notes to frontend");
             }
@@ -387,105 +386,40 @@ namespace ScreenLoop.Backend.App
             }
         }
 
-        // GitHub API response model - complete model with JsonPropertyName attributes
+        /// <summary>Where the outgoing version leaves its number while an update is applied.</summary>
+        public static readonly string PreviousVersionPath = Path.Combine(Path.GetTempPath(), "screenloop.tmp");
+
+        /// <summary>After an update, opens the notes of everything newer than the version that was replaced.</summary>
+        public static async Task ShowReleaseNotesAfterUpdate()
+        {
+            try
+            {
+                if (UpdateManager.CurrentVersion == null || !File.Exists(PreviousVersionPath)) return;
+
+                string previousVersion = File.ReadAllText(PreviousVersionPath);
+                File.Delete(PreviousVersionPath);
+                if (previousVersion == UpdateManager.CurrentVersion.ToString()) return; // the update did not go through
+
+                Log.Information($"Updated from version {previousVersion} to {UpdateManager.CurrentVersion}");
+                await MessageService.SendFrontendMessage("ShowReleaseNotes", previousVersion);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning(ex, "Could not show the release notes after the update");
+            }
+        }
+
+        // The parts of the GitHub API response that are used.
         private class GitHubRelease
         {
-            public string? Url { get; set; }
-
-            [JsonPropertyName("html_url")]
-            public string? HtmlUrl { get; set; }
-
             [JsonPropertyName("tag_name")]
             public required string TagName { get; set; }
 
-            public string? Name { get; set; }
-            public bool Draft { get; set; }
             public bool Prerelease { get; set; }
             public string? Body { get; set; }
 
-            [JsonPropertyName("created_at")]
-            public DateTime? CreatedAt { get; set; }
-
             [JsonPropertyName("published_at")]
             public DateTime? PublishedAt { get; set; }
-
-            [JsonPropertyName("target_commitish")]
-            public string? TargetCommitish { get; set; }
-
-            [JsonPropertyName("assets_url")]
-            public string? AssetsUrl { get; set; }
-
-            [JsonPropertyName("upload_url")]
-            public string? UploadUrl { get; set; }
-
-            public long Id { get; set; }
-
-            [JsonPropertyName("tarball_url")]
-            public string? TarballUrl { get; set; }
-
-            [JsonPropertyName("zipball_url")]
-            public string? ZipballUrl { get; set; }
-
-            public List<GitHubAsset>? Assets { get; set; }
-
-            public GitHubUser? Author { get; set; }
-
-            [JsonPropertyName("node_id")]
-            public string? NodeId { get; set; }
-        }
-
-        // GitHub asset model
-        private class GitHubAsset
-        {
-            public string? Url { get; set; }
-            public long Id { get; set; }
-
-            [JsonPropertyName("node_id")]
-            public string? NodeId { get; set; }
-
-            public string? Name { get; set; }
-            public string? Label { get; set; }
-
-            [JsonPropertyName("content_type")]
-            public string? ContentType { get; set; }
-
-            public string? State { get; set; }
-            public long Size { get; set; }
-
-            [JsonPropertyName("download_count")]
-            public int DownloadCount { get; set; }
-
-            [JsonPropertyName("created_at")]
-            public DateTime CreatedAt { get; set; }
-
-            [JsonPropertyName("updated_at")]
-            public DateTime UpdatedAt { get; set; }
-
-            [JsonPropertyName("browser_download_url")]
-            public string? BrowserDownloadUrl { get; set; }
-
-            public GitHubUser? Uploader { get; set; }
-        }
-
-        // GitHub user model
-        private class GitHubUser
-        {
-            public string? Login { get; set; }
-            public long Id { get; set; }
-
-            [JsonPropertyName("node_id")]
-            public string? NodeId { get; set; }
-
-            [JsonPropertyName("avatar_url")]
-            public string? AvatarUrl { get; set; }
-
-            [JsonPropertyName("html_url")]
-            public string? HtmlUrl { get; set; }
-
-            public string? Type { get; set; }
-
-            [JsonPropertyName("site_admin")]
-            public bool SiteAdmin { get; set; }
         }
     }
 }

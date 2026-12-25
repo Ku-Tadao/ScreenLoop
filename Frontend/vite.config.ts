@@ -31,6 +31,8 @@ export default defineConfig({
           if (id.includes('react-dom')) return 'react-dom';
           if (id.includes('react-dnd')) return 'react-dnd';
           if (id.includes('lucide')) return 'lucide';
+          // Only the release notes dialog needs these, so they load with it.
+          if (id.includes('markdown-to-jsx') || id.includes('semver')) return;
           return 'vendor';
         },
       },

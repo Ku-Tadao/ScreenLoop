@@ -4,15 +4,15 @@ using ScreenLoop.Backend.Media;
 using ScreenLoop.Backend.Shared;
 using ScreenLoop.Backend.Windows.Storage;
 using Serilog;
+using System.Collections.Concurrent;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace ScreenLoop.Backend.Services
 {
     internal class RecoveryService
     {
-        private static readonly Dictionary<string, OrphanedFile> _pendingRecoveries = new();
-        private static readonly Dictionary<string, string> _detectedGames = new();
+        // Concurrent: "recover all" sends one confirmation per file and each runs on its own thread.
+        private static readonly ConcurrentDictionary<string, OrphanedFile> _pendingRecoveries = new();
 
         public static async Task CheckForOrphanedFilesAsync()
         {
@@ -32,8 +32,7 @@ namespace ScreenLoop.Backend.Services
                     string recoveryId = Guid.NewGuid().ToString();
                     _pendingRecoveries[recoveryId] = orphanedFile;
 
-                    FileInfo fileInfo = new FileInfo(orphanedFile.FilePath);
-                    double fileSizeMB = fileInfo.Length / (1024.0 * 1024.0);
+                    double fileSizeMB = orphanedFile.SizeBytes / (1024.0 * 1024.0);
                     string formattedSize = fileSizeMB >= 1024
                         ? $"{fileSizeMB / 1024.0:F2} GB"
                         : $"{fileSizeMB:F2} MB";
@@ -47,14 +46,6 @@ namespace ScreenLoop.Backend.Services
                         _ => orphanedFile.Type.ToString()
                     };
 
-                    // The game name is derived from the folder the file sits in
-                    string? detectedGame = orphanedFile.FolderGame;
-
-                    if (!string.IsNullOrEmpty(detectedGame))
-                    {
-                        _detectedGames[recoveryId] = detectedGame;
-                    }
-
                     return new
                     {
                         recoveryId,
@@ -63,7 +54,8 @@ namespace ScreenLoop.Backend.Services
                         type = orphanedFile.Type.ToString(),
                         typeLabel,
                         fileSize = formattedSize,
-                        detectedGame
+                        // The game name is derived from the folder the file sits in
+                        detectedGame = orphanedFile.FolderGame
                     };
                 }).ToList();
 
@@ -96,39 +88,55 @@ namespace ScreenLoop.Backend.Services
                     ? gameOverrideElement.GetString()
                     : null;
 
-                if (!_pendingRecoveries.TryGetValue(recoveryId, out OrphanedFile? orphanedFile))
+                if (!_pendingRecoveries.TryRemove(recoveryId, out OrphanedFile? orphanedFile))
                 {
                     Log.Warning($"No pending recovery found for recoveryId: {recoveryId}");
                     return;
                 }
 
-                _pendingRecoveries.Remove(recoveryId);
+                // The prompt can be minutes old. A file that got its metadata meanwhile was not
+                // orphaned but still being finished, and belongs to the library now.
+                if (action != "skip" && File.Exists(GetMetadataPath(orphanedFile.FilePath, orphanedFile.Type)))
+                {
+                    Log.Information($"No longer orphaned, leaving it alone: {orphanedFile.FileName}");
+                    return;
+                }
 
                 switch (action)
                 {
                     case "recover":
-                        string? gameName = gameOverride;
-                        if (string.IsNullOrEmpty(gameName))
-                        {
-                            gameName = _detectedGames.TryGetValue(recoveryId, out string? detected) ? detected : null;
-                        }
-                        await RecoverFile(orphanedFile, gameName);
-                        _detectedGames.Remove(recoveryId);
+                        await RecoverFile(orphanedFile, string.IsNullOrEmpty(gameOverride) ? orphanedFile.FolderGame : gameOverride);
                         await SettingsService.LoadContentFromFolderIntoState(true);
                         break;
                     case "delete":
                         DeleteFile(orphanedFile);
-                        _detectedGames.Remove(recoveryId);
                         break;
                     case "skip":
                         Log.Information($"User skipped recovery for: {orphanedFile.FileName}");
-                        _detectedGames.Remove(recoveryId);
                         break;
                 }
             }
             catch (Exception ex)
             {
                 Log.Error($"Error handling recovery confirmation: {ex.Message}");
+            }
+        }
+
+        private static string GetMetadataPath(string videoFile, Content.ContentType type) =>
+            Path.Combine(FolderNames.GetMetadataFolderPath(type), $"{Path.GetFileNameWithoutExtension(videoFile)}.json");
+
+        /// <summary>The size of a file, or null while something still writes to it (or it is gone).</summary>
+        private static long? GetFinishedFileSize(string path)
+        {
+            try
+            {
+                // Not sharing write access makes this fail while a recording or export has it open.
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                return stream.Length;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return null;
             }
         }
 
@@ -164,7 +172,6 @@ namespace ScreenLoop.Backend.Services
             foreach (var type in contentTypes)
             {
                 string videoFolder = PathUtils.Combine(contentFolder, FolderNames.GetVideoFolderName(type));
-                string metadataFolder = FolderNames.GetMetadataFolderPath(type);
 
                 if (!Directory.Exists(videoFolder))
                     continue;
@@ -174,10 +181,7 @@ namespace ScreenLoop.Backend.Services
 
                 foreach (var videoFile in videoFiles)
                 {
-                    string fileName = Path.GetFileNameWithoutExtension(videoFile);
-                    string metadataFile = Path.Combine(metadataFolder, $"{fileName}.json");
-
-                    if (!File.Exists(metadataFile))
+                    if (!File.Exists(GetMetadataPath(videoFile, type)) && GetFinishedFileSize(videoFile) is { } sizeBytes)
                     {
                         // Detect game from parent folder name (e.g., "Full Sessions/PUBG/video.mp4" -> "PUBG").
                         // Both sides are normalized first: Directory.GetFiles returns platform
@@ -200,6 +204,7 @@ namespace ScreenLoop.Backend.Services
                             FilePath = videoFile,
                             Type = type,
                             FileName = Path.GetFileName(videoFile),
+                            SizeBytes = sizeBytes,
                             FolderGame = folderGame
                         });
                     }
@@ -273,6 +278,7 @@ namespace ScreenLoop.Backend.Services
             }
             public required Content.ContentType Type { get; set; }
             public required string FileName { get; set; }
+            public required long SizeBytes { get; set; }
             public string? FolderGame { get; set; }
         }
     }

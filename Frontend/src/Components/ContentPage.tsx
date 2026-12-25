@@ -2,8 +2,15 @@ import { useAppState } from '../Context/AppStateContext';
 import ContentCard from './ContentCard';
 import { useSelectedVideo } from '../Context/SelectedVideoContext';
 import { Content, ContentType } from '../Models/types';
-import { useScroll } from '../Context/ScrollContext';
-import { useLayoutEffect, useRef, useState, useMemo, useEffect, useCallback } from 'react';
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  useMemo,
+  useEffect,
+  useCallback,
+  type ReactNode,
+} from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { FileUp, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -13,62 +20,50 @@ import { useModal } from '../Context/ModalContext';
 import Button from './Button';
 import ConfirmationModal from './ConfirmationModal';
 import { useWebSocketContext } from '../Context/WebSocketContext';
+import { useSettings } from '../Context/SettingsContext';
+import { useCompression } from '../Context/CompressionContext';
+
+// Where each library page was scrolled to, so leaving the editor returns to the same card.
+const scrollPositions: Record<string, number> = {};
 
 interface ContentPageProps {
-  contentType: ContentType;
-  contentTypes?: ContentType[];
-  sectionId: string;
+  /** Must keep its identity between renders. */
+  contentTypes: ContentType[];
+  sectionId: 'clips' | 'sessions';
   title: string;
+  emptyHint: string;
   Icon: LucideIcon;
-  progressItems?: Record<string, any>; // For AI highlights or clipping progress
-  isProgressVisible?: boolean;
-  progressCardElement?: React.ReactNode; // Direct element instead of component
+  progressCard?: ReactNode;
   favoriteFilter?: 'all' | 'favorites';
   onFavoriteFilterChange?: (filter: 'all' | 'favorites') => void;
 }
 
 export default function ContentPage({
-  contentType,
   contentTypes,
   sectionId,
   title,
+  emptyHint,
   Icon,
-  progressItems = {},
-  isProgressVisible = false,
-  progressCardElement,
+  progressCard,
   favoriteFilter = 'all',
   onFavoriteFilterChange,
 }: ContentPageProps) {
   const state = useAppState();
   const { setSelectedVideo } = useSelectedVideo();
-  const { scrollPositions, setScrollPosition } = useScroll();
-  const { isModalOpen, openModal, closeModal } = useModal();
+  const { openModal, closeModal } = useModal();
   const { isConnected } = useWebSocketContext();
+  const { showNewBadgeOnVideos } = useSettings();
+  const { compressionProgress } = useCompression();
   const containerRef = useRef<HTMLDivElement>(null);
-  const isSettingScroll = useRef(false);
-  const initialScrollPosition = useRef(
-    sectionId === 'clips'
-      ? scrollPositions.clips
-      : sectionId === 'highlights'
-        ? scrollPositions.highlights
-        : sectionId === 'replayBuffer'
-          ? scrollPositions.replayBuffer
-          : sectionId === 'sessions'
-            ? scrollPositions.sessions
-            : 0,
-  );
 
-  const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  // Paths, not names: a clip and a session made in the same second share a file name.
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [isCtrlPressed, setIsCtrlPressed] = useState(false);
 
-  // Keyed on a primitive so the filtered list keeps a stable identity across renders.
-  // Rebuilding it inline made every downstream useMemo (sorting, filtering, the selection
-  // reconciliation effect) recompute on every render.
-  const visibleTypesKey = (contentTypes ?? [contentType]).join(',');
-  const contentItems = useMemo(() => {
-    const types = visibleTypesKey.split(',') as ContentType[];
-    return state.content.filter((video) => types.includes(video.type));
-  }, [state.content, visibleTypesKey]);
+  const contentItems = useMemo(
+    () => state.content.filter((video) => contentTypes.includes(video.type)),
+    [state.content, contentTypes],
+  );
   const [selectedGames, setSelectedGames] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem(`${sectionId}-filters`);
@@ -150,35 +145,36 @@ export default function ContentPage({
     localStorage.setItem(`${sectionId}-sort`, JSON.stringify(option));
   };
 
+  // Only what is on screen counts as selected, so a filter can never leave files marked for
+  // deletion that nobody can see.
+  const selectedItems = useMemo(
+    () => filteredItems.filter((item) => selectedPaths.has(item.filePath)),
+    [filteredItems, selectedPaths],
+  );
+  const isSelectionMode = isCtrlPressed || selectedItems.length > 0;
+
   const handleCardClick = useCallback(
-    (video: Content) => {
-      if (isCtrlPressed) {
-        setSelectedItems((prev) => {
-          const newSet = new Set(prev);
-          if (newSet.has(video.fileName)) {
-            newSet.delete(video.fileName);
-          } else {
-            newSet.add(video.fileName);
-          }
-          return newSet;
-        });
-      } else {
-        if (selectedItems.size === 0) {
-          setSelectedVideo(video);
-        } else {
-          setSelectedItems(new Set());
-        }
+    (video: Content, ctrlKey: boolean) => {
+      // The click knows about Ctrl even when it was pressed before the window had focus.
+      if (!isSelectionMode && !ctrlKey) {
+        setSelectedVideo(video);
+        return;
       }
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(video.filePath)) next.add(video.filePath);
+        return next;
+      });
     },
-    [isCtrlPressed, selectedItems.size, setSelectedVideo],
+    [isSelectionMode, setSelectedVideo],
   );
 
   const handleDeleteSelected = useCallback(() => {
-    if (selectedItems.size === 0 || !isConnected) return;
+    if (selectedItems.length === 0 || !isConnected) return;
 
-    const items = Array.from(selectedItems).map((fileName) => ({
+    const items = selectedItems.map(({ fileName, type }) => ({
       FileName: fileName,
-      ContentType: state.content.find((item) => item.fileName === fileName)?.type ?? contentType,
+      ContentType: type,
     }));
 
     const count = items.length;
@@ -187,20 +183,19 @@ export default function ContentPage({
         title={`Delete ${count} ${count === 1 ? 'file' : 'files'}?`}
         description="This permanently deletes the selected media files from disk. This action cannot be undone."
         confirmText="Delete permanently"
-        cancelText="Cancel"
         onConfirm={() => {
           sendMessageToBackend('DeleteMultipleContent', { Items: items });
-          setSelectedItems(new Set());
+          setSelectedPaths(new Set());
           closeModal();
         }}
         onCancel={closeModal}
       />,
     );
-  }, [selectedItems, contentType, state.content, openModal, closeModal, isConnected]);
+  }, [selectedItems, openModal, closeModal, isConnected]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (isModalOpen) return;
+      if (document.querySelector('dialog[open]')) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if (e.key === 'Control') {
@@ -209,18 +204,18 @@ export default function ContentPage({
 
       if (e.ctrlKey && e.key === 'a') {
         e.preventDefault();
-        if (selectedItems.size === filteredItems.length && filteredItems.length > 0) {
-          setSelectedItems(new Set());
-        } else {
-          setSelectedItems(new Set(filteredItems.map((item) => item.fileName)));
-        }
+        setSelectedPaths(
+          selectedItems.length === filteredItems.length
+            ? new Set()
+            : new Set(filteredItems.map((item) => item.filePath)),
+        );
       }
 
       if (e.key === 'Escape') {
-        setSelectedItems(new Set());
+        setSelectedPaths(new Set());
       }
 
-      if (e.key === 'Delete' && selectedItems.size > 0) {
+      if (e.key === 'Delete' && selectedItems.length > 0) {
         e.preventDefault();
         handleDeleteSelected();
       }
@@ -247,125 +242,48 @@ export default function ContentPage({
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [selectedItems, filteredItems, isModalOpen, handleDeleteSelected]);
-
-  const prevContentFileNamesRef = useRef<string>('');
-
-  useEffect(() => {
-    const currentKey = contentItems.map((item) => item.fileName).join(',');
-
-    if (currentKey === prevContentFileNamesRef.current) return;
-    prevContentFileNamesRef.current = currentKey;
-
-    const validFileNames = new Set(contentItems.map((item) => item.fileName));
-
-    setSelectedItems((prev) => {
-      let hasInvalid = false;
-      prev.forEach((fileName) => {
-        if (!validFileNames.has(fileName)) {
-          hasInvalid = true;
-        }
-      });
-      if (!hasInvalid) return prev; // Return same reference if nothing changed
-
-      const newSet = new Set<string>();
-      prev.forEach((fileName) => {
-        if (validFileNames.has(fileName)) {
-          newSet.add(fileName);
-        }
-      });
-      return newSet;
-    });
-  }, [contentItems]);
+  }, [selectedItems, filteredItems, handleDeleteSelected]);
 
   useLayoutEffect(() => {
-    const position = initialScrollPosition.current;
-
-    if (containerRef.current && position > 0) {
-      isSettingScroll.current = true;
-      containerRef.current.scrollTop = position;
-      setTimeout(() => {
-        isSettingScroll.current = false;
-      }, 100);
-    }
-  }, []); // Only run on mount
-
-  const scrollTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const handleScroll = () => {
-    if (containerRef.current && !isSettingScroll.current) {
-      if (scrollTimeout.current) {
-        clearTimeout(scrollTimeout.current);
-      }
-
-      scrollTimeout.current = setTimeout(() => {
-        const currentPos = containerRef.current?.scrollTop;
-        if (currentPos === undefined) return;
-
-        const pageKey =
-          sectionId === 'clips'
-            ? 'clips'
-            : sectionId === 'highlights'
-              ? 'highlights'
-              : sectionId === 'replayBuffer'
-                ? 'replayBuffer'
-                : sectionId === 'sessions'
-                  ? 'sessions'
-                  : null;
-
-        if (pageKey) {
-          setScrollPosition(pageKey, currentPos);
-        }
-      }, 500);
-    }
-  };
-
-  const progressValues = Object.values(progressItems);
-  const hasProgress = progressValues.length > 0;
+    if (containerRef.current) containerRef.current.scrollTop = scrollPositions[sectionId] ?? 0;
+  }, [sectionId]);
 
   return (
     <div
       ref={containerRef}
-      className="workspace-page space-y-6 overflow-y-auto h-full overflow-x-hidden"
-      onScroll={handleScroll}
+      className="workspace-page overflow-y-auto h-full overflow-x-hidden"
+      onScroll={(e) => {
+        scrollPositions[sectionId] = e.currentTarget.scrollTop;
+      }}
     >
-      <div className="workspace-heading library-heading">
+      <div className="workspace-heading">
         <div>
-          <p className="eyebrow">Local library</p>
           <h1>{title}</h1>
-          <p className="mt-2 text-sm text-screen-muted">
-            {filteredItems.length} of {contentItems.length} recordings · Review, trim, and keep your
-            favorites.
+          <p className="mt-1 text-sm tabular-nums text-screen-muted">
+            {filteredItems.length === contentItems.length
+              ? `${contentItems.length} saved`
+              : `${filteredItems.length} of ${contentItems.length} shown`}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {sectionId === 'clips' && onFavoriteFilterChange && (
-            <div className="flex gap-1.5">
-              <button
-                className={`btn btn-sm border-base-400 ${
-                  favoriteFilter === 'all' ? 'btn-primary' : 'btn-secondary'
-                }`}
-                onClick={() => onFavoriteFilterChange('all')}
-                aria-pressed={favoriteFilter === 'all'}
-              >
-                All
-              </button>
-              <button
-                className={`btn btn-sm border-base-400 ${
-                  favoriteFilter === 'favorites' ? 'btn-primary' : 'btn-secondary'
-                }`}
-                onClick={() => onFavoriteFilterChange('favorites')}
-                aria-pressed={favoriteFilter === 'favorites'}
-              >
-                Favorites
-              </button>
+          {onFavoriteFilterChange && (
+            <div className="segmented" role="group" aria-label="Show">
+              {(['all', 'favorites'] as const).map((filter) => (
+                <button
+                  key={filter}
+                  type="button"
+                  onClick={() => onFavoriteFilterChange(filter)}
+                  aria-pressed={favoriteFilter === filter}
+                >
+                  {filter === 'all' ? 'All' : 'Favorites'}
+                </button>
+              ))}
             </div>
           )}
-          {(sectionId === 'sessions' || sectionId === 'replayBuffer') && (
+          {sectionId === 'sessions' && (
             <Button
-              variant="primary"
               size="sm"
-              className="no-animation h-8 gap-1"
+              className="h-8 gap-1.5"
               disabled={!isConnected}
               title={!isConnected ? 'Waiting for ScreenLoop to reconnect' : undefined}
               onClick={() => sendMessageToBackend('ImportFile', { sectionId })}
@@ -378,37 +296,36 @@ export default function ContentPage({
             uniqueGames={uniqueGames}
             onGameFilterChange={handleGameFilterChange}
             onSortChange={handleSortChange}
-            sectionId={sectionId}
             selectedGames={selectedGames}
             sortOption={sortOption}
           />
         </div>
       </div>
 
-      {contentItems.length > 0 || hasProgress ? (
+      {contentItems.length > 0 || progressCard ? (
         <div className="library-grid">
-          {isProgressVisible && progressCardElement}
+          {progressCard}
 
           {filteredItems.map((video) => (
             <ContentCard
               key={`${video.type}:${video.fileName}`}
               content={video}
-              onClick={() => handleCardClick(video)}
-              type={video.type}
-              isSelected={selectedItems.has(video.fileName)}
-              isSelectionMode={isCtrlPressed || selectedItems.size > 0}
+              cacheFolder={state.cacheFolder}
+              compression={compressionProgress[video.filePath]}
+              showNewBadge={showNewBadgeOnVideos}
+              onClick={handleCardClick}
+              isSelected={selectedPaths.has(video.filePath)}
+              isSelectionMode={isSelectionMode}
             />
           ))}
 
-          {filteredItems.length === 0 && !hasProgress && (
-            <div className="col-span-full flex h-64 flex-col items-center justify-center text-gray-400">
-              <Icon size={48} className="mb-3" />
-              <p className="text-lg font-medium text-gray-200">No matching {title.toLowerCase()}</p>
-              <p className="mt-1 text-sm">Clear the current filters to see all available items.</p>
+          {filteredItems.length === 0 && !progressCard && (
+            <div className="empty-library col-span-full">
+              <Icon aria-hidden="true" />
+              <p className="font-semibold">No {title.toLowerCase()} match these filters</p>
               <Button
-                variant="primary"
                 size="sm"
-                className="mt-4"
+                className="mt-4 h-8"
                 onClick={() => {
                   handleGameFilterChange([]);
                   onFavoriteFilterChange?.('all');
@@ -421,24 +338,24 @@ export default function ContentPage({
         </div>
       ) : (
         <div className="empty-library">
-          <Icon size={36} className="mb-4 text-primary" />
-          <p className="text-lg font-semibold">No {title.toLowerCase()} yet</p>
-          <p className="mt-2 text-sm text-screen-muted">
-            Your saved recordings will appear here, ready to review and edit.
-          </p>
+          <Icon aria-hidden="true" />
+          <p className="font-semibold">No {title.toLowerCase()} yet</p>
+          <p className="mt-1 text-sm text-screen-muted">{emptyHint}</p>
         </div>
       )}
 
       <AnimatePresence>
-        {selectedItems.size > 0 && (
+        {selectedItems.length > 0 && (
           <motion.div
-            initial={{ opacity: 0, y: 50 }}
+            initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 50 }}
-            transition={{ duration: 0.2 }}
-            className="selection-bar fixed bottom-4 left-1/2 -translate-x-1/2 px-4 py-2 flex items-center gap-3 z-50"
+            exit={{ opacity: 0, y: 8 }}
+            transition={{ duration: 0.16 }}
+            className="selection-bar"
           >
-            <span className="text-sm text-gray-300">{selectedItems.size} Selected</span>
+            <span className="mr-1 text-sm tabular-nums" role="status">
+              {selectedItems.length} selected
+            </span>
             <Button
               variant="danger"
               size="sm"
@@ -450,12 +367,7 @@ export default function ContentPage({
               <Trash2 size={16} />
               Delete
             </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              className="h-8"
-              onClick={() => setSelectedItems(new Set())}
-            >
+            <Button size="sm" className="h-8" onClick={() => setSelectedPaths(new Set())}>
               Cancel
             </Button>
           </motion.div>

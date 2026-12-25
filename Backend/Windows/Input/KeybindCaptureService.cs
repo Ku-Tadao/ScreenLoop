@@ -97,21 +97,23 @@ namespace ScreenLoop.Backend.Windows.Input
 
             if (keybindings != null && keybindings.Count > 0)
             {
-                _boundMainKeys = new HashSet<int>();
+                // Published only when complete: the hook thread reads it while this runs on another one.
+                var boundMainKeys = new HashSet<int>();
                 foreach (var kb in keybindings)
                 {
                     foreach (var key in kb.Keys)
                     {
                         if (key != VK_CONTROL && key != VK_ALT && key != VK_SHIFT)
                         {
-                            _boundMainKeys.Add(key);
+                            boundMainKeys.Add(key);
                             foreach (var alias in GetKeyAliases(key))
                             {
-                                _boundMainKeys.Add(alias);
+                                boundMainKeys.Add(alias);
                             }
                         }
                     }
                 }
+                _boundMainKeys = boundMainKeys;
             }
             else
             {
@@ -455,8 +457,13 @@ namespace ScreenLoop.Backend.Windows.Input
                 _lastActionAtUtc = now;
             }
 
-            Log.Information("Hotkey action {Action} triggered by {Source}", action, source);
-            HandleKeybindAction(action);
+            // Off this thread: until the low-level hook returns, no key press reaches any app, and
+            // logging waits for the disk and the preview toggle for OBS.
+            Task.Run(() =>
+            {
+                Log.Information("Hotkey action {Action} triggered by {Source}", action, source);
+                HandleKeybindAction(action);
+            });
         }
 
         private static void HandleKeybindAction(KeybindAction action)

@@ -4,9 +4,9 @@ using Serilog;
 namespace ScreenLoop.Backend.Media
 {
     /// <summary>
-    /// Minimal ISO-BMFF (MP4) box reader used to extract per-track audio names
-    /// from ScreenLoop/OBS recordings. OBS writes each audio encoder's name into a
-    /// custom `trak/udta/name` atom that FFmpeg's mov demuxer does not surface,
+    /// Minimal ISO-BMFF (MP4) box reader used to extract the duration and the per-track
+    /// audio names of ScreenLoop/OBS recordings. OBS writes each audio encoder's name into
+    /// a custom `trak/udta/name` atom that FFmpeg's mov demuxer does not surface,
     /// so we walk the box tree ourselves.
     /// </summary>
     internal static class Mp4BoxReader
@@ -20,6 +20,16 @@ namespace ScreenLoop.Backend.Media
         /// than two audio tracks.
         /// </summary>
         public static async Task<List<string?>?> ReadAudioTrackNamesAsync(string filePath)
+        {
+            var names = (await ReadInfoAsync(filePath))?.AudioTrackNames;
+            return names?.Count >= 2 ? names : null;
+        }
+
+        /// <summary>
+        /// Returns the duration and the raw name of every audio track, or null when the file
+        /// isn't parsable as ISO-BMFF. Duration is zero when the header doesn't hold it.
+        /// </summary>
+        public static async Task<(TimeSpan Duration, List<string?> AudioTrackNames)?> ReadInfoAsync(string filePath)
         {
             try
             {
@@ -37,7 +47,7 @@ namespace ScreenLoop.Backend.Media
                 var rawNames = new List<string?>();
                 ParseMoov(moov, rawNames);
 
-                return rawNames.Count >= 2 ? rawNames : null;
+                return (ReadDuration(moov), rawNames);
             }
             catch (Exception ex)
             {
@@ -98,6 +108,30 @@ namespace ScreenLoop.Backend.Media
             }
 
             return null;
+        }
+
+        // Reads the presentation duration from `mvhd`.
+        private static TimeSpan ReadDuration(byte[] moov)
+        {
+            double seconds = 0;
+            foreach (var box in EnumerateBoxes(moov, 0, moov.Length))
+            {
+                // A fragmented file only counts its first samples in the header.
+                if (box.Type == "mvex") return TimeSpan.Zero;
+
+                // fullbox(4) + created + modified + timescale(4) + duration. Version 1 widens
+                // both dates and the duration to 64 bits.
+                if (box.Type != "mvhd" || box.PayloadLength < 32) continue;
+                bool wide = moov[box.PayloadStart] == 1;
+                int timescaleAt = box.PayloadStart + (wide ? 20 : 12);
+                uint timescale = ReadUInt32BE(moov, timescaleAt);
+                ulong duration = wide ? ReadUInt64BE(moov, timescaleAt + 4) : ReadUInt32BE(moov, timescaleAt + 4);
+                bool unknown = duration == (wide ? ulong.MaxValue : uint.MaxValue);
+                if (timescale != 0 && !unknown) seconds = (double)duration / timescale;
+            }
+
+            // Anything over a year is a damaged header; let ffmpeg decide instead.
+            return seconds < TimeSpan.FromDays(365).TotalSeconds ? TimeSpan.FromSeconds(seconds) : TimeSpan.Zero;
         }
 
         // Walks `trak` boxes inside the moov payload and, for each audio trak,

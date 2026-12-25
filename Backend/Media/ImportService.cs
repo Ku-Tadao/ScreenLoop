@@ -11,6 +11,9 @@ namespace ScreenLoop.Backend.Media
 {
     public static class ImportService
     {
+        private static int _activeImports;
+        public static bool IsBusy => Volatile.Read(ref _activeImports) != 0;
+
         public static async Task HandleImportFile(JsonElement parameters)
         {
             int importId = Guid.NewGuid().GetHashCode();
@@ -59,7 +62,8 @@ namespace ScreenLoop.Backend.Media
                             Title = "Import MP4 Video Files",
                             CheckFileExists = true,
                             CheckPathExists = true,
-                            Multiselect = true
+                            Multiselect = true,
+                            RestoreDirectory = true
                         };
 
                         if (openFileDialog.ShowDialog() == DialogResult.OK)
@@ -107,23 +111,16 @@ namespace ScreenLoop.Backend.Media
                 Log.Error($"Error during import process: {ex.Message}");
 
                 // Send error progress update for the entire import process
-                try
+                await MessageService.SendFrontendMessage("ImportProgress", new
                 {
-                    await MessageService.SendFrontendMessage("ImportProgress", new
-                    {
-                        id = importId,
-                        progress = 0,
-                        fileName = "Import Failed",
-                        totalFiles = 0,
-                        currentFileIndex = 0,
-                        status = "error",
-                        message = $"Import process failed: {ex.Message}"
-                    });
-                }
-                catch (Exception msgEx)
-                {
-                    Log.Warning($"Failed to send import error message: {msgEx.Message}");
-                }
+                    id = importId,
+                    progress = 0,
+                    fileName = "Import Failed",
+                    totalFiles = 0,
+                    currentFileIndex = 0,
+                    status = "error",
+                    message = $"Import process failed: {ex.Message}"
+                });
 
                 await MessageService.ShowModal("Import Error", $"An error occurred during import: {ex.Message}", "error");
             }
@@ -133,6 +130,19 @@ namespace ScreenLoop.Backend.Media
         /// Executes the actual import of files
         /// </summary>
         public static async Task ExecuteImport(string[] selectedFiles, Content.ContentType contentType)
+        {
+            Interlocked.Increment(ref _activeImports);
+            try
+            {
+                await ImportFiles(selectedFiles, contentType);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activeImports);
+            }
+        }
+
+        private static async Task ImportFiles(string[] selectedFiles, Content.ContentType contentType)
         {
             int importId = Guid.NewGuid().GetHashCode();
 
@@ -149,6 +159,18 @@ namespace ScreenLoop.Backend.Media
                 string originalFileName = Path.GetFileNameWithoutExtension(sourceFile);
                 string fileExtension = Path.GetExtension(sourceFile);
                 string? targetFilePath = null;
+                string? partialFilePath = null;
+
+                // filePercent is how far this file is; the message carries the total over all files.
+                Task SendProgress(double filePercent) => MessageService.SendFrontendMessage("ImportProgress", new
+                {
+                    id = importId,
+                    progress = (i * 100 + filePercent) / selectedFiles.Length,
+                    fileName = originalFileName,
+                    totalFiles = selectedFiles.Length,
+                    currentFileIndex = i + 1,
+                    status = "importing"
+                });
 
                 // Validate file extension is MP4
                 if (!fileExtension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
@@ -165,23 +187,7 @@ namespace ScreenLoop.Backend.Media
                     Directory.CreateDirectory(targetFolder);
 
                     // Send initial progress for current file
-                    double progressPercent = (double)i / selectedFiles.Length * 100;
-                    try
-                    {
-                        await MessageService.SendFrontendMessage("ImportProgress", new
-                        {
-                            id = importId,
-                            progress = progressPercent,
-                            fileName = originalFileName,
-                            totalFiles = selectedFiles.Length,
-                            currentFileIndex = i + 1,
-                            status = "importing"
-                        });
-                    }
-                    catch (Exception msgEx)
-                    {
-                        Log.Warning($"Failed to send import progress message: {msgEx.Message}");
-                    }
+                    await SendProgress(0);
 
                     // Generate unique filename with timestamp
                     string timestamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
@@ -199,8 +205,12 @@ namespace ScreenLoop.Backend.Media
 
                     Log.Information($"Importing {originalFileName} to {targetFilePath}");
 
-                    // Copy the video file to target location
-                    File.Copy(sourceFile, targetFilePath);
+                    // Copy under another name, so closing ScreenLoop halfway does not leave a broken
+                    // video in the library. A read-only source would give a copy that can't be deleted.
+                    partialFilePath = targetFilePath + ".partial";
+                    File.Copy(sourceFile, partialFilePath);
+                    File.SetAttributes(partialFilePath, FileAttributes.Normal);
+                    File.Move(partialFilePath, targetFilePath);
 
                     // Extract recording date from file
                     DateTime recordingDate = File.GetCreationTime(sourceFile);
@@ -252,22 +262,7 @@ namespace ScreenLoop.Backend.Media
                     }
 
                     // Send progress after file copy
-                    try
-                    {
-                        await MessageService.SendFrontendMessage("ImportProgress", new
-                        {
-                            id = importId,
-                            progress = progressPercent + (25.0 / selectedFiles.Length),
-                            fileName = originalFileName,
-                            totalFiles = selectedFiles.Length,
-                            currentFileIndex = i + 1,
-                            status = "importing"
-                        });
-                    }
-                    catch (Exception msgEx)
-                    {
-                        Log.Warning($"Failed to send import progress message: {msgEx.Message}");
-                    }
+                    await SendProgress(25);
 
                     // Create metadata file with detected game name and date
                     await ContentService.CreateMetadataFile(targetFilePath, contentType, "Unknown", null, originalFileName.Replace("_", " "), recordingDate != DateTime.MinValue ? recordingDate : null, isImported: true, audioTrackNames: audioTrackNames);
@@ -276,56 +271,15 @@ namespace ScreenLoop.Backend.Media
                     await GeneralUtils.EnsureFileReady(targetFilePath);
 
                     // Send progress after metadata creation
-                    try
-                    {
-                        await MessageService.SendFrontendMessage("ImportProgress", new
-                        {
-                            id = importId,
-                            progress = progressPercent + (50.0 / selectedFiles.Length),
-                            fileName = originalFileName,
-                            totalFiles = selectedFiles.Length,
-                            currentFileIndex = i + 1,
-                            status = "importing"
-                        });
-                    }
-                    catch (Exception msgEx)
-                    {
-                        Log.Warning($"Failed to send import progress message: {msgEx.Message}");
-                    }
+                    await SendProgress(50);
 
                     // Create thumbnail image
                     await ContentService.CreateThumbnail(targetFilePath, contentType);
 
                     // Send progress after thumbnail creation
-                    try
-                    {
-                        await MessageService.SendFrontendMessage("ImportProgress", new
-                        {
-                            id = importId,
-                            progress = progressPercent + (75.0 / selectedFiles.Length),
-                            fileName = originalFileName,
-                            totalFiles = selectedFiles.Length,
-                            currentFileIndex = i + 1,
-                            status = "importing"
-                        });
-                    }
-                    catch (Exception msgEx)
-                    {
-                        Log.Warning($"Failed to send import progress message: {msgEx.Message}");
-                    }
+                    await SendProgress(75);
 
-                    // Create waveform data asynchronously
-                    _ = Task.Run(async () =>
-                    {
-                        try
-                        {
-                            await ContentService.CreateWaveformFile(targetFilePath, contentType);
-                        }
-                        catch (Exception waveformEx)
-                        {
-                            Log.Warning(waveformEx, "Waveform generation failed for imported file {FilePath}", targetFilePath);
-                        }
-                    });
+                    await ContentService.CreateWaveformFile(targetFilePath, contentType);
 
                     importedCount++;
                     Log.Information($"Successfully imported {originalFileName}");
@@ -335,10 +289,11 @@ namespace ScreenLoop.Backend.Media
                     failedCount++;
                     Log.Error(ex, $"Failed to import {originalFileName}");
 
-                    if (!string.IsNullOrEmpty(targetFilePath))
+                    if (targetFilePath != null)
                     {
                         try
                         {
+                            if (partialFilePath != null) File.Delete(partialFilePath);
                             await ContentService.DeleteContent(targetFilePath, contentType, sendToFrontend: false);
                         }
                         catch (Exception cleanupEx)
@@ -348,45 +303,30 @@ namespace ScreenLoop.Backend.Media
                     }
 
                     // Send error progress update
-                    double progressPercent = (double)i / selectedFiles.Length * 100;
-                    try
+                    await MessageService.SendFrontendMessage("ImportProgress", new
                     {
-                        await MessageService.SendFrontendMessage("ImportProgress", new
-                        {
-                            id = importId,
-                            progress = progressPercent + (100.0 / selectedFiles.Length),
-                            fileName = originalFileName,
-                            totalFiles = selectedFiles.Length,
-                            currentFileIndex = i + 1,
-                            status = "error",
-                            message = $"Failed to import: {ex.Message}"
-                        });
-                    }
-                    catch (Exception msgEx)
-                    {
-                        Log.Warning($"Failed to send import error progress message: {msgEx.Message}");
-                    }
+                        id = importId,
+                        progress = (i + 1) * 100.0 / selectedFiles.Length,
+                        fileName = originalFileName,
+                        totalFiles = selectedFiles.Length,
+                        currentFileIndex = i + 1,
+                        status = "error",
+                        message = $"Failed to import: {ex.Message}"
+                    });
                 }
             }
 
             // Send final progress update
-            try
+            await MessageService.SendFrontendMessage("ImportProgress", new
             {
-                await MessageService.SendFrontendMessage("ImportProgress", new
-                {
-                    id = importId,
-                    progress = 100,
-                    fileName = importedCount > 0 ? "Finished" : "Failed",
-                    totalFiles = selectedFiles.Length,
-                    currentFileIndex = selectedFiles.Length,
-                    status = importedCount > 0 ? "done" : "error",
-                    message = $"Completed: {importedCount} successful, {failedCount} failed"
-                });
-            }
-            catch (Exception msgEx)
-            {
-                Log.Warning($"Failed to send final import progress message: {msgEx.Message}");
-            }
+                id = importId,
+                progress = 100,
+                fileName = importedCount > 0 ? "Finished" : "Failed",
+                totalFiles = selectedFiles.Length,
+                currentFileIndex = selectedFiles.Length,
+                status = importedCount > 0 ? "done" : "error",
+                message = $"Completed: {importedCount} successful, {failedCount} failed"
+            });
 
             // Reload content list to include newly imported files
             await SettingsService.LoadContentFromFolderIntoState();

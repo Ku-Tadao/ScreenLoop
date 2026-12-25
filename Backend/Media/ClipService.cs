@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Text.Json;
 using ScreenLoop.Backend.App;
 using ScreenLoop.Backend.Core.Models;
@@ -19,6 +18,10 @@ namespace ScreenLoop.Backend.Media
         private static int? ActiveClipId;
         private static Process? ActiveFFmpegProcess;
         private static volatile bool ClipCancelled;
+        // Not ".mp4": the library would list a half-written clip.
+        // Work files live next to the finished clip, so publishing it is a rename that cannot stop
+        // halfway. StorageService.DeleteLeftoverWorkFiles removes what a crash leaves behind.
+        private const string WorkFileSuffix = ".clip.partial";
 
         public static async Task CreateClips(List<Segment> segments, int? maxSizeMb = null)
         {
@@ -42,7 +45,6 @@ namespace ScreenLoop.Backend.Media
             List<string> tempClipFiles = new List<string>();
             string? concatFilePath = null;
             string? stagedClipPath = null;
-            string? publishedClipPath = null;
 
             try
             {
@@ -161,13 +163,13 @@ namespace ScreenLoop.Backend.Media
                             continue;
                         }
 
-                        string tempFileName = PathUtils.Combine(Path.GetTempPath(), $"clip{Guid.NewGuid()}.mp4");
+                        string tempFileName = PathUtils.Combine(outputFolder, $"{Guid.NewGuid()}{WorkFileSuffix}");
                         tempClipFiles.Add(tempFileName);
                         double clipDuration = segment.EndTime - segment.StartTime;
 
                         List<string>? segmentTrackNames = perSegmentTrackNames[segmentIndex];
 
-                        await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, unionAudioLayout, videoKbps, audioKbps, progress =>
+                        await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, unionAudioLayout, segments.Count > 1, videoKbps, audioKbps, progress =>
                         {
                             double clampedProgress = Math.Clamp(progress, 0, 1);
                             double currentProgress = progressStart + (processedDuration + clampedProgress * clipDuration) / totalDuration * (progressEnd - progressStart);
@@ -201,21 +203,19 @@ namespace ScreenLoop.Backend.Media
                     else
                     {
                         concatFilePath ??= PathUtils.Combine(Path.GetTempPath(), $"concat_list_{Guid.NewGuid()}.txt");
-                        // The concat demuxer needs each entry quoted and terminated.
-                        await File.WriteAllLinesAsync(concatFilePath, tempClipFiles.Select(f => $"file '{f.Replace("\\", "\\\\").Replace("'", "\\'")}'"));
+                        await File.WriteAllLinesAsync(concatFilePath, tempClipFiles.Select(EncodingArgs.GetConcatLine));
 
-                        stagedClipPath = PathUtils.Combine(Path.GetTempPath(), $"clip{Guid.NewGuid()}.mp4");
+                        stagedClipPath = PathUtils.Combine(outputFolder, $"{Guid.NewGuid()}{WorkFileSuffix}");
                         string concatArgs = "-c copy ";
                         if (unionAudioLayout != null)
                         {
                             // Re-encode multi-track audio to fix DTS misalignment between streams.
                             string audioBitrate = EncodingArgs.GetAudioBitrate(settings, audioKbps);
-                            string metadataArgs = string.Join(" ", unionAudioLayout.Select((name, i) => $"-metadata:s:a:{i} title=\"{name}\""));
-                            concatArgs = $"-map 0 -c:v copy -c:a aac -b:a {audioBitrate} {metadataArgs} ";
+                            concatArgs = $"-map 0 -c:v copy -c:a aac -b:a {audioBitrate} {EncodingArgs.GetTrackTitleArgs(unionAudioLayout)}";
                         }
 
                         await RunClipEncode(id,
-                            $"-y -f concat -safe 0 -i \"{concatFilePath}\" {concatArgs}-avoid_negative_ts make_zero -movflags +faststart \"{stagedClipPath}\"",
+                            $"-y -f concat -safe 0 -i \"{concatFilePath}\" {concatArgs}-avoid_negative_ts make_zero -movflags +faststart -f mp4 \"{stagedClipPath}\"",
                             totalDuration, _ => { });
                     }
 
@@ -247,7 +247,6 @@ namespace ScreenLoop.Backend.Media
                         throw new OperationCanceledException();
 
                     File.Move(stagedClipPath, outputFilePath);
-                    publishedClipPath = outputFilePath;
                     ActiveClipId = null;
                 }
 
@@ -272,12 +271,6 @@ namespace ScreenLoop.Backend.Media
             {
                 Log.Error($"[Clip {id}] Error creating clip: {ex.Message}");
                 Log.Error($"[Clip {id}] Stack trace: {ex.StackTrace}");
-
-                // Clean up any partially created output file
-                if (publishedClipPath != null)
-                {
-                    SafeDelete(publishedClipPath);
-                }
 
                 string cardError = ex.Message;
                 if (ex is FFmpegException ffEx)
@@ -314,7 +307,7 @@ namespace ScreenLoop.Backend.Media
 
         private static async Task ExtractClip(int clipId, string inputFilePath, string outputFilePath, double startTime, double endTime,
                             List<string>? audioTrackNames, List<int>? mutedAudioTracks, Dictionary<int, double>? audioTrackVolumes, List<string>? targetAudioLayout,
-                            int? videoKbps, int? audioKbps, Action<double> progressCallback)
+                            bool willBeJoined, int? videoKbps, int? audioKbps, Action<double> progressCallback)
         {
             double duration = endTime - startTime;
             var settings = Settings.Instance;
@@ -329,6 +322,10 @@ namespace ScreenLoop.Backend.Media
             string filterArgs = "";
             string extraInputArgs = "";
 
+            string durationStr = FFmpegService.FormatNumber(duration);
+            string silenceInput = $"-f lavfi -t {durationStr} -i \"anullsrc=cl=stereo:r=48000\"";
+            bool sourceHasAudio = (await Mp4BoxReader.ReadInfoAsync(inputFilePath))?.AudioTrackNames.Count != 0;
+
             if (targetAudioLayout != null && targetAudioLayout.Count > 0)
             {
                 // Normalise output to the union layout so every temp clip has identical stream layout.
@@ -337,7 +334,6 @@ namespace ScreenLoop.Backend.Media
                 // streams in the same filtergraph causes a scheduler deadlock in FFmpeg.
                 var filterParts = new List<string>();
                 var mapParts = new List<string> { "-map 0:v:0" };
-                var metaParts = new List<string>();
                 var extraInputParts = new List<string>();
                 int silenceInputIdx = 1; // lavfi inputs start at 1 (0 is the main file)
 
@@ -395,12 +391,10 @@ namespace ScreenLoop.Backend.Media
                     }
                 }
 
-                string durationStr = duration.ToString(CultureInfo.InvariantCulture);
-                string silenceInput = $"-f lavfi -t {durationStr} -i \"anullsrc=cl=stereo:r=48000\"";
                 string atrim = $"atrim=end={durationStr},asetpts=PTS-STARTPTS";
 
                 // Position 0: Full Mix
-                if (!sourceHasIndividualTracks)
+                if (sourceHasAudio && !sourceHasIndividualTracks)
                 {
                     // No individual track metadata -- pass through the source's default audio
                     filterParts.Add($"[0:a:0]{atrim}[out_a0]");
@@ -422,7 +416,8 @@ namespace ScreenLoop.Backend.Media
                 }
                 else
                 {
-                    // Apply per-track volume before mixing
+                    // Apply per-track volume before mixing. normalize=0 keeps the levels the player
+                    // previews; by default amix divides every track by the number of tracks.
                     var mixInputLabels = new List<string>();
                     foreach (int i in enabledSourceTracks)
                     {
@@ -431,7 +426,7 @@ namespace ScreenLoop.Backend.Media
                         if (Math.Abs(vol - 1.0) > 0.001)
                         {
                             string volLabel = $"[vol_mix_{i}]";
-                            filterParts.Add($"{srcLabel}volume={vol.ToString(CultureInfo.InvariantCulture)}{volLabel}");
+                            filterParts.Add($"{srcLabel}volume={FFmpegService.FormatNumber(vol)}{volLabel}");
                             mixInputLabels.Add(volLabel);
                         }
                         else
@@ -440,10 +435,9 @@ namespace ScreenLoop.Backend.Media
                         }
                     }
                     string inputs = string.Join("", mixInputLabels);
-                    filterParts.Add($"{inputs}amix=inputs={enabledSourceTracks.Count}:duration=longest,{atrim}[out_a0]");
+                    filterParts.Add($"{inputs}amix=inputs={enabledSourceTracks.Count}:duration=longest:normalize=0,{atrim}[out_a0]");
                     mapParts.Add("-map \"[out_a0]\"");
                 }
-                metaParts.Add($"-metadata:s:a:0 title=\"{targetAudioLayout[0]}\"");
 
                 // Positions 1+: individual tracks aligned by name
                 for (int j = 1; j < targetAudioLayout.Count; j++)
@@ -461,13 +455,12 @@ namespace ScreenLoop.Backend.Media
                         mapParts.Add($"-map \"[out_a{j}]\"");
                         silenceInputIdx++;
                     }
-                    metaParts.Add($"-metadata:s:a:{j} title=\"{targetAudioLayout[j]}\"");
                 }
 
                 filterArgs = filterParts.Count > 0 ? $"-filter_complex \"{string.Join(";", filterParts)}\" " : "";
                 extraInputArgs = extraInputParts.Count > 0 ? string.Join(" ", extraInputParts) + " " : "";
                 mapArgs = string.Join(" ", mapParts) + " ";
-                metadataArgs = string.Join(" ", metaParts) + " ";
+                metadataArgs = EncodingArgs.GetTrackTitleArgs(targetAudioLayout);
             }
             else
             {
@@ -503,7 +496,7 @@ namespace ScreenLoop.Backend.Media
                                 double vol = GetTrackVolume(audioTrackVolumes, i);
                                 if (Math.Abs(vol - 1.0) > 0.001)
                                 {
-                                    filterPartsList.Add($"[0:a:{i}]volume={vol.ToString(CultureInfo.InvariantCulture)}[vol_{i}]");
+                                    filterPartsList.Add($"[0:a:{i}]volume={FFmpegService.FormatNumber(vol)}[vol_{i}]");
                                     mixInputLabels.Add($"[vol_{i}]");
                                 }
                                 else
@@ -521,13 +514,13 @@ namespace ScreenLoop.Backend.Media
                             else
                             {
                                 string allInputs = string.Join("", mixInputLabels);
-                                filterPartsList.Add($"{allInputs}amix=inputs={enabledTracks.Count}:duration=longest[mix]");
+                                filterPartsList.Add($"{allInputs}amix=inputs={enabledTracks.Count}:duration=longest:normalize=0[mix]");
                                 filterArgs = $"-filter_complex \"{string.Join(";", filterPartsList)}\" ";
                                 mapArgs = "-map 0:v:0 -map \"[mix]\" ";
                             }
                         }
 
-                        metadataArgs = "-metadata:s:a:0 title=\"Full Mix\" ";
+                        metadataArgs = EncodingArgs.GetTrackTitleArgs(["Full Mix"]);
                     }
                     else
                     {
@@ -537,12 +530,19 @@ namespace ScreenLoop.Backend.Media
                 else if (settings.ClipKeepSeparateAudioTracks && audioTrackNames != null)
                 {
                     mapArgs = "-map 0:v:0 -map 0:a ";
-                    for (int i = 0; i < audioTrackNames.Count; i++)
-                        metadataArgs += $"-metadata:s:a:{i} title=\"{audioTrackNames[i]}\" ";
+                    metadataArgs = EncodingArgs.GetTrackTitleArgs(audioTrackNames);
+                }
+
+                if (willBeJoined && !sourceHasAudio)
+                {
+                    // Joining copies the streams of the first clip, so one without audio would
+                    // mute all the others.
+                    extraInputArgs = silenceInput + " ";
+                    filterArgs = "";
+                    mapArgs = "-map 0:v:0 -map 1:a:0 ";
                 }
             }
 
-            string verboseFlag = filterArgs.Length > 0 || extraInputArgs.Length > 0 ? "-v verbose " : "";
             string scaleFilter = EncodingArgs.GetScaleFilter(settings.ClipResolution);
             string videoFilterArgs = "";
 
@@ -567,18 +567,15 @@ namespace ScreenLoop.Backend.Media
                 }
             }
 
-            // When using the union layout, force a consistent sample rate on every output audio stream.
-            // Source tracks may be 44.1 kHz while the anullsrc silence inputs are 48 kHz, so without this
-            // each temp clip's per-slot sample rate depends on whether the slot got real audio or silence.
-            // The concat demuxer then uses the first clip's stream params for subsequent clips, playing
-            // mismatched samples at the wrong rate (the reported "shrunken audio").
-            string audioRateArg = targetAudioLayout != null ? "-ar 48000 " : "";
+            // Every clip that gets joined needs the same audio format. The concat demuxer uses the first
+            // clip's stream params for the ones after it, playing mismatched samples at the wrong rate
+            // (the reported "shrunken audio"). Sources can be 44.1 kHz or mono, and the anullsrc silence
+            // inputs are 48 kHz stereo.
+            string audioRateArg = willBeJoined || targetAudioLayout != null ? "-ar 48000 -ac 2 " : "";
             string audioCodecArgs = EncodingArgs.GetAudioCodecArgs(settings, audioKbps);
-            string arguments = $"-y {verboseFlag}-ss {startTime.ToString(CultureInfo.InvariantCulture)} -t {duration.ToString(CultureInfo.InvariantCulture)} " +
+            string arguments = $"-y -ss {FFmpegService.FormatNumber(startTime)} -t {durationStr} " +
                              $"-i \"{inputFilePath}\" {extraInputArgs}{filterArgs}{mapArgs}{videoCodecArgs} {fpsArg} " +
-                             $"{videoFilterArgs}{audioCodecArgs} {audioRateArg}{metadataArgs}-t {duration.ToString(CultureInfo.InvariantCulture)} -movflags +faststart \"{outputFilePath}\"";
-            Log.Information("Extracting clip");
-            Log.Information($"FFmpeg arguments: {arguments}");
+                             $"{videoFilterArgs}{audioCodecArgs} {audioRateArg}{metadataArgs}-t {durationStr} -movflags +faststart -f mp4 \"{outputFilePath}\"";
 
             await RunClipEncode(clipId, arguments, duration, progressCallback);
         }
@@ -696,7 +693,7 @@ namespace ScreenLoop.Backend.Media
         {
             double vol = GetTrackVolume(audioTrackVolumes, trackIndex);
             if (Math.Abs(vol - 1.0) > 0.001)
-                return $"volume={vol.ToString(CultureInfo.InvariantCulture)}";
+                return $"volume={FFmpegService.FormatNumber(vol)}";
             return "acopy";
         }
     }

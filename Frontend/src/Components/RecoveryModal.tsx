@@ -1,6 +1,7 @@
-import { useState, useMemo, useRef, useEffect } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { RecoveryFileData } from '../Models/WebSocketMessages';
+import { openFileLocation } from '../Utils/FileUtils';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import { useAppState } from '../Context/AppStateContext';
 import Button from './Button';
@@ -14,226 +15,163 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [remainingFiles, setRemainingFiles] = useState(files);
   const [gameOverrides, setGameOverrides] = useState<Record<string, string>>({});
-  const [inputValue, setInputValue] = useState('');
-  const [showDropdown, setShowDropdown] = useState(false);
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const appState = useAppState();
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const { content } = useAppState();
 
   const currentFile = remainingFiles[currentIndex];
   const totalCount = remainingFiles.length;
+  const game = gameOverrides[currentFile.recoveryId] ?? currentFile.detectedGame ?? '';
+  const isConfirmingDelete = confirmDeleteId === currentFile.recoveryId;
+  const knownGames = [...new Set(content.map((item) => item.game?.trim()))]
+    .filter((name) => name && name !== 'Unknown')
+    .sort();
 
-  const getCurrentGame = (file: RecoveryFileData) => {
-    return gameOverrides[file.recoveryId] || file.detectedGame || '';
-  };
-
-  // Suggest the game names already present in the library. This used to read a
-  // backend-provided game list that is never sent, so the dropdown was always empty.
-  const allGames = useMemo(() => {
-    const names = new Set<string>();
-    for (const item of appState.content) {
-      const name = item.game?.trim();
-      if (name && name !== 'Unknown') names.add(name);
-    }
-    return [...names].sort();
-  }, [appState.content]);
-
-  const filteredGames = useMemo(() => {
-    const query = inputValue.trim().toLowerCase();
-
-    // Show first 10 games if no search query or query is too short
-    if (!query || query.length < 2) return allGames.slice(0, 10);
-
-    // First try startsWith
-    const startsWithMatches = allGames.filter((game) => game.toLowerCase().startsWith(query));
-
-    // If fewer than 3 results, add includes matches (excluding duplicates)
-    if (startsWithMatches.length < 3) {
-      const includesMatches = allGames.filter((game) => {
-        const gameLower = game.toLowerCase();
-        return gameLower.includes(query) && !gameLower.startsWith(query);
-      });
-      return [...startsWithMatches, ...includesMatches];
-    }
-
-    return startsWithMatches;
-  }, [inputValue, allGames]);
-
-  useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
-        setShowDropdown(false);
-        setInputValue('');
-      }
-    };
-
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, []);
-
-  const handleGameSelect = (game: string) => {
-    const newOverrides = { ...gameOverrides, [currentFile.recoveryId]: game };
-
-    if (currentFile.detectedGame) {
-      remainingFiles.forEach((file) => {
-        if (
-          file.detectedGame === currentFile.detectedGame &&
-          file.recoveryId !== currentFile.recoveryId
-        ) {
-          newOverrides[file.recoveryId] = game;
-        }
-      });
-    }
-
-    setGameOverrides(newOverrides);
-    setInputValue('');
-    setShowDropdown(false);
-  };
-
-  const openInExplorer = () => {
-    sendMessageToBackend('OpenFileLocation', { FilePath: currentFile.filePath });
+  // Files that were detected as the same game get the same correction.
+  const setGame = (value: string) => {
+    const corrected = remainingFiles.filter(
+      (file) =>
+        file === currentFile ||
+        (currentFile.detectedGame && file.detectedGame === currentFile.detectedGame),
+    );
+    setGameOverrides((prev) => ({
+      ...prev,
+      ...Object.fromEntries(corrected.map((file) => [file.recoveryId, value])),
+    }));
   };
 
   const handleAction = (action: 'recover' | 'delete' | 'skip') => {
-    const selectedGame = getCurrentGame(currentFile);
-
     sendMessageToBackend('RecoveryConfirm', {
       recoveryId: currentFile.recoveryId,
       action,
-      gameOverride: selectedGame || undefined,
+      gameOverride: game.trim() || undefined,
     });
 
-    const newRemainingFiles = remainingFiles.filter((_, idx) => idx !== currentIndex);
-
+    const newRemainingFiles = remainingFiles.filter((file) => file !== currentFile);
     if (newRemainingFiles.length === 0) {
       onClose();
       return;
     }
-
     setRemainingFiles(newRemainingFiles);
-    if (currentIndex >= newRemainingFiles.length) {
-      setCurrentIndex(newRemainingFiles.length - 1);
-    }
-  };
-
-  const goToPrevious = () => {
-    if (currentIndex > 0) {
-      setCurrentIndex(currentIndex - 1);
-    }
-  };
-
-  const goToNext = () => {
-    if (currentIndex < totalCount - 1) {
-      setCurrentIndex(currentIndex + 1);
-    }
+    setCurrentIndex(Math.min(currentIndex, newRemainingFiles.length - 1));
   };
 
   return (
     <>
-      <div className="modal-header pb-4 border-b border-gray-700">
-        <div className="flex items-center justify-between w-full pr-8">
-          <h2 className="font-bold text-3xl mb-0 text-warning">Recover Video Files?</h2>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={goToPrevious} disabled={currentIndex === 0}>
-              <ChevronLeft size={20} />
-            </Button>
-            <span className="text-gray-400 text-sm">
-              {currentIndex + 1} of {totalCount}
-            </span>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={goToNext}
-              disabled={currentIndex === totalCount - 1}
-            >
-              <ChevronRight size={20} />
-            </Button>
-          </div>
-        </div>
+      <div className="modal-header border-b pb-5">
+        <h2 id="modal-title" className="pr-10 text-base-content">
+          Recover recording
+        </h2>
+        <p className="mt-1 text-sm text-screen-muted">
+          ScreenLoop did not finish saving this file, probably because it closed while recording.
+        </p>
         <Button
           variant="ghost"
           size="sm"
           icon
           className="absolute right-4 top-4 z-10"
           onClick={onClose}
+          aria-label="Close dialog"
         >
-          ✕
+          <X aria-hidden="true" size={20} />
         </Button>
       </div>
 
-      <div className="modal-body py-2 mt-4">
-        <div className="text-gray-300 text-lg mb-4">
-          Found video file without metadata:
-          <div className="font-semibold mt-2">{currentFile.fileName}</div>
-          <div className="text-sm text-gray-400 mt-1">This may be from a crashed recording.</div>
+      <div className="mt-5">
+        <div className="mb-4 flex min-h-8 items-center justify-between gap-4">
+          <p className="min-w-0 break-words text-sm font-semibold">{currentFile.fileName}</p>
+          {totalCount > 1 && (
+            <div className="flex shrink-0 items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                icon
+                onClick={() => setCurrentIndex(currentIndex - 1)}
+                disabled={currentIndex === 0}
+                aria-label="Previous file"
+              >
+                <ChevronLeft size={18} />
+              </Button>
+              <span className="text-xs tabular-nums text-screen-muted">
+                {currentIndex + 1} of {totalCount}
+              </span>
+              <Button
+                variant="ghost"
+                size="sm"
+                icon
+                onClick={() => setCurrentIndex(currentIndex + 1)}
+                disabled={currentIndex === totalCount - 1}
+                aria-label="Next file"
+              >
+                <ChevronRight size={18} />
+              </Button>
+            </div>
+          )}
         </div>
 
-        <div className="bg-base-200 rounded-lg p-4 space-y-2">
-          <div className="flex justify-between items-center">
-            <span className="text-gray-400">Type</span>
-            <span className="text-gray-200 font-medium">{currentFile.typeLabel}</span>
-          </div>
-          <div className="flex justify-between items-center">
-            <span className="text-gray-400">Size</span>
-            <span className="text-gray-200 font-medium">{currentFile.fileSize}</span>
-          </div>
-          <div className="flex justify-between items-center">
-            <span className="text-gray-400">Game</span>
-            <div className="relative" ref={dropdownRef}>
-              <input
-                type="text"
-                className="input input-sm bg-base-300 border-base-400 text-gray-200 font-medium w-[200px]"
-                placeholder={getCurrentGame(currentFile) || 'Search games...'}
-                value={inputValue}
-                onChange={(e) => {
-                  setInputValue(e.target.value);
-                  setShowDropdown(true);
-                }}
-                onFocus={() => {
-                  setShowDropdown(true);
-                }}
-              />
-              {showDropdown && filteredGames.length > 0 && inputValue.trim().length >= 2 && (
-                <div className="absolute z-50 w-full mt-1 bg-base-200 border border-base-400 rounded-lg shadow-lg max-h-[7.5rem] overflow-y-auto">
-                  {filteredGames.map((game) => {
-                    const isSelected = game === getCurrentGame(currentFile);
-                    return (
-                      <div
-                        key={game}
-                        className={`p-2 hover:bg-base-300 cursor-pointer border-b border-base-300 last:border-b-0 text-sm truncate ${isSelected ? 'bg-accent/20 text-accent font-medium' : ''}`}
-                        onClick={() => handleGameSelect(game)}
-                        title={game}
-                      >
-                        {game}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-          <div className="flex justify-between items-center">
-            <span className="text-gray-400">Location</span>
+        <dl className="grid grid-cols-[auto_1fr] items-center gap-x-6 gap-y-3 text-sm [&_dt]:text-screen-muted">
+          <dt>Type</dt>
+          <dd>{currentFile.typeLabel}</dd>
+          <dt>Size</dt>
+          <dd className="tabular-nums">{currentFile.fileSize}</dd>
+          <dt>
+            <label htmlFor="recovery-game">Game</label>
+          </dt>
+          <dd>
+            <input
+              id="recovery-game"
+              list="recovery-games"
+              className="input input-sm w-full max-w-xs"
+              placeholder={currentFile.detectedGame || 'Unknown'}
+              value={game}
+              onChange={(e) => setGame(e.target.value)}
+            />
+            <datalist id="recovery-games">
+              {knownGames.map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </dd>
+          <dt>Location</dt>
+          <dd>
             <button
-              onClick={openInExplorer}
-              className="text-blue-400 hover:text-blue-300 underline text-sm"
+              type="button"
+              onClick={() => openFileLocation(currentFile.filePath)}
+              className="text-primary hover:underline"
             >
               Open in File Explorer
             </button>
-          </div>
-        </div>
+          </dd>
+        </dl>
       </div>
 
-      <div className="modal-action mt-6 flex justify-end gap-3">
-        <Button variant="success" onClick={() => handleAction('recover')}>
-          Recover
-        </Button>
-        <Button variant="danger" onClick={() => handleAction('delete')}>
-          Delete
-        </Button>
-        <Button variant="primary" onClick={() => handleAction('skip')}>
-          Skip
-        </Button>
-      </div>
+      {/* The keys stop React from reusing the old buttons, which would skip autoFocus on Cancel. */}
+      {isConfirmingDelete ? (
+        <div key="confirm" className="modal-action mt-6 items-center gap-3">
+          <p className="mr-auto text-sm" role="alert">
+            Delete this file from disk? This cannot be undone.
+          </p>
+          <Button autoFocus onClick={() => setConfirmDeleteId(null)}>
+            Cancel
+          </Button>
+          <Button variant="danger" onClick={() => handleAction('delete')}>
+            Delete permanently
+          </Button>
+        </div>
+      ) : (
+        <div key="actions" className="modal-action mt-6 gap-3">
+          <Button
+            variant="danger"
+            className="mr-auto"
+            onClick={() => setConfirmDeleteId(currentFile.recoveryId)}
+          >
+            Delete
+          </Button>
+          <Button onClick={() => handleAction('skip')}>Skip</Button>
+          <Button variant="success" onClick={() => handleAction('recover')}>
+            Recover
+          </Button>
+        </div>
+      )}
     </>
   );
 }

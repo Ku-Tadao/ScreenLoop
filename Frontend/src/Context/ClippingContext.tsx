@@ -1,4 +1,13 @@
-import { createContext, useContext, useState, useEffect, useRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useState,
+  useEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import { useSegments } from './SegmentsContext';
 import { useSettings } from './SettingsContext';
@@ -11,13 +20,12 @@ export interface ClippingProgress {
   error?: string;
 }
 
-export interface ClippingContextType {
+interface ClippingContextType {
   clippingProgress: Record<number, ClippingProgress>;
-  removeClipping: (id: number) => void;
   cancelClip: (id: number) => void;
 }
 
-export const ClippingContext = createContext<ClippingContextType | undefined>(undefined);
+const ClippingContext = createContext<ClippingContextType | undefined>(undefined);
 
 export function ClippingProvider({ children }: { children: ReactNode }) {
   const [clippingProgress, setClippingProgress] = useState<Record<number, ClippingProgress>>({});
@@ -78,27 +86,22 @@ export function ClippingProvider({ children }: { children: ReactNode }) {
     };
   }, [settings.clipClearSegmentsAfterCreatingClip, removeSegment]);
 
-  const removeClipping = (id: number) => {
-    setClippingProgress((prev) => {
-      const { [id]: _, ...rest } = prev;
-      return rest;
-    });
-  };
-
-  const cancelClip = (id: number) => {
+  const cancelClip = useCallback((id: number) => {
     suppressedIds.current.add(id);
     sendMessageToBackend('CancelClip', { id });
     setClippingProgress((prev) => {
       const { [id]: _, ...rest } = prev;
       return rest;
     });
-  };
+  }, []);
 
-  return (
-    <ClippingContext.Provider value={{ clippingProgress, removeClipping, cancelClip }}>
-      {children}
-    </ClippingContext.Provider>
+  // This provider re-renders on every segment edit; the memo keeps its consumers out of that.
+  const contextValue = useMemo(
+    () => ({ clippingProgress, cancelClip }),
+    [clippingProgress, cancelClip],
   );
+
+  return <ClippingContext.Provider value={contextValue}>{children}</ClippingContext.Provider>;
 }
 
 export function useClipping() {

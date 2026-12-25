@@ -2,28 +2,28 @@ import { Clapperboard } from 'lucide-react';
 import { useState } from 'react';
 import { useClipping } from '../Context/ClippingContext';
 import ContentPage from '../Components/ContentPage';
-import ContentCard from '../Components/ContentCard';
+import { ContentCardSkeleton } from '../Components/ContentCard';
+import type { ContentType } from '../Models/types';
+
+const CLIP_TYPES: ContentType[] = ['Clip', 'Buffer'];
 
 export default function Clips() {
   const { clippingProgress } = useClipping();
   const [favoriteFilter, setFavoriteFilter] = useState<'all' | 'favorites'>('all');
 
-  // Pre-render the progress card element
-  const progressCardElement =
-    Object.keys(clippingProgress).length > 0 ? (
-      <ContentCard key="clipping-progress" type="Clip" isLoading />
-    ) : null;
-
   return (
     <ContentPage
-      contentType="Clip"
-      contentTypes={['Clip', 'Buffer']}
+      contentTypes={CLIP_TYPES}
       sectionId="clips"
       title="Clips"
+      emptyHint="Replays you save and clips you cut from a session appear here."
       Icon={Clapperboard}
-      progressItems={clippingProgress}
-      isProgressVisible={Object.keys(clippingProgress).length > 0}
-      progressCardElement={progressCardElement}
+      progressCard={
+        // A failed clip stays in the list for a moment so the sidebar can show the error.
+        Object.values(clippingProgress).some(({ progress }) => progress >= 0) && (
+          <ContentCardSkeleton label="Creating clip" />
+        )
+      }
       favoriteFilter={favoriteFilter}
       onFavoriteFilterChange={setFavoriteFilter}
     />

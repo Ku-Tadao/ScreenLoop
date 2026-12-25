@@ -3,6 +3,8 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   ReactNode,
@@ -12,14 +14,13 @@ type ModalSize = 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl';
 
 interface ModalOptions {
   size?: ModalSize;
-  /** @deprecated Use size: '3xl' instead. */
-  wide?: boolean;
+  /** Runs when the modal goes away without an answer: Escape, backdrop, or another modal replacing it. */
+  onDismiss?: () => void;
 }
 
 interface ModalContextType {
   openModal: (content: ReactNode, options?: ModalOptions) => void;
   closeModal: () => void;
-  isModalOpen: boolean;
 }
 
 const ModalContext = createContext<ModalContextType | undefined>(undefined);
@@ -38,10 +39,7 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
   const [modalContent, setModalContent] = useState<ReactNode>(null);
   const [sizeClass, setSizeClass] = useState('');
   const cleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const modalGenerationRef = useRef(0);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
-  // Track if the initial mousedown started on the backdrop
-  const backdropMouseDownRef = useRef<boolean>(false);
+  const onDismissRef = useRef<(() => void) | undefined>(undefined);
 
   const clearPendingCleanup = useCallback(() => {
     if (cleanupTimerRef.current !== null) {
@@ -50,35 +48,40 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     }
   }, []);
 
-  const openModal = (content: ReactNode, options?: ModalOptions) => {
-    clearPendingCleanup();
-    modalGenerationRef.current += 1;
-    returnFocusRef.current = document.activeElement as HTMLElement | null;
-    setModalContent(content);
-    const resolvedSize: ModalSize | undefined =
-      options?.size ?? (options?.wide ? '3xl' : undefined);
-    setSizeClass(resolvedSize ? SIZE_CLASS[resolvedSize] : '');
-    requestAnimationFrame(() => {
-      if (modalRef.current && !modalRef.current.open) modalRef.current.showModal();
-    });
-  };
+  const openModal = useCallback(
+    (content: ReactNode, options?: ModalOptions) => {
+      clearPendingCleanup();
+      onDismissRef.current?.();
+      onDismissRef.current = options?.onDismiss;
+      setModalContent(content);
+      setSizeClass(options?.size ? SIZE_CLASS[options.size] : '');
+    },
+    [clearPendingCleanup],
+  );
 
-  const finishClose = useCallback(() => {
-    clearPendingCleanup();
-    const closingGeneration = modalGenerationRef.current;
-    cleanupTimerRef.current = setTimeout(() => {
-      if (closingGeneration !== modalGenerationRef.current) return;
-      setModalContent(null);
-      setSizeClass('');
-      cleanupTimerRef.current = null;
-    }, 150);
-    requestAnimationFrame(() => returnFocusRef.current?.focus());
-  }, [clearPendingCleanup]);
+  // The browser itself returns focus to the element that had it when the dialog closes.
+  useLayoutEffect(() => {
+    const dialog = modalRef.current;
+    if (!dialog || !modalContent) return;
+    if (!dialog.open) dialog.showModal();
+    dialog.querySelector<HTMLElement>('[data-autofocus]')?.focus();
+  }, [modalContent]);
 
   const closeModal = useCallback(() => {
-    if (modalRef.current?.open) modalRef.current.close();
-    else finishClose();
-  }, [finishClose]);
+    onDismissRef.current = undefined;
+    modalRef.current?.close();
+    clearPendingCleanup();
+    cleanupTimerRef.current = setTimeout(() => {
+      cleanupTimerRef.current = null;
+      setModalContent(null);
+      setSizeClass('');
+    }, 150);
+  }, [clearPendingCleanup]);
+
+  const dismiss = () => {
+    onDismissRef.current?.();
+    closeModal();
+  };
 
   useEffect(
     () => () => {
@@ -87,58 +90,32 @@ export const ModalProvider: React.FC<{ children: ReactNode }> = ({ children }) =
     [clearPendingCleanup],
   );
 
-  const isModalOpen = modalContent !== null;
+  const contextValue = useMemo(() => ({ openModal, closeModal }), [openModal, closeModal]);
 
   return (
-    <ModalContext.Provider value={{ openModal, closeModal, isModalOpen }}>
+    <ModalContext.Provider value={contextValue}>
       {children}
       {modalContent && (
         <dialog
           ref={modalRef}
           className="modal modal-bottom sm:modal-middle"
-          aria-label="Dialog"
+          aria-labelledby="modal-title"
           onCancel={(event) => {
             event.preventDefault();
-            closeModal();
+            dismiss();
           }}
-          onClose={finishClose}
-          onMouseDown={(e) => {
-            // Only mark as backdrop interaction if the mousedown started on the dialog backdrop
-            backdropMouseDownRef.current = e.target === modalRef.current;
-          }}
-          onClick={(e) => {
-            // Close only if both mousedown and click occurred on the backdrop
-            if (e.target === modalRef.current && backdropMouseDownRef.current) {
-              backdropMouseDownRef.current = false;
-              closeModal();
-            } else {
-              backdropMouseDownRef.current = false;
-            }
+          onClose={() => {
+            // The browser can close a dialog without a cancel event. The event also arrives late,
+            // when another modal may already be open.
+            if (!modalRef.current?.open) dismiss();
           }}
         >
-          <div
-            className={`modal-box max-h-[90vh] bg-base-300 ${sizeClass}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {modalContent}
+          <div className={`modal-box max-h-[90vh] bg-base-300 ${sizeClass}`}>{modalContent}</div>
+          {/* A button only gets a click when the press also started on it, so a text selection
+              dragged out of the box does not close the modal. */}
+          <div className="modal-backdrop">
+            <button type="button" tabIndex={-1} aria-label="Close dialog" onClick={dismiss} />
           </div>
-          <form
-            method="dialog"
-            className="modal-backdrop"
-            onMouseDown={() => {
-              // Mark that interaction started on the backdrop overlay
-              backdropMouseDownRef.current = true;
-            }}
-            onClick={() => {
-              // Close only if interaction started on backdrop (prevents drag-out closes)
-              if (backdropMouseDownRef.current) {
-                backdropMouseDownRef.current = false;
-                closeModal();
-              }
-            }}
-          >
-            <button aria-label="Close dialog">close</button>
-          </form>
         </dialog>
       )}
     </ModalContext.Provider>

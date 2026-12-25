@@ -26,14 +26,16 @@ const MigrationOverlay: React.FC = () => {
   }
 
   return (
-    <div className="fixed inset-0 bg-base-300/95 z-[9999] flex items-center justify-center">
-      <div className="text-center max-w-md">
-        <div className="mb-6">
-          <span className="loading loading-spinner loading-lg text-primary"></span>
-        </div>
-        <h2 className="text-2xl font-bold mb-4">Updating ScreenLoop</h2>
-        <p className="text-base-content/70 mb-6">
-          Preparing your content for the new version. Almost done!
+    <div
+      className="fixed inset-0 z-[9999] flex items-center justify-center bg-base-200"
+      role="alert"
+    >
+      <div className="max-w-md px-6 text-center">
+        <span className="loading loading-spinner loading-lg text-primary"></span>
+        <h2 className="mt-6 text-xl font-semibold">Updating your library</h2>
+        <p className="mt-2 text-sm text-screen-muted">
+          ScreenLoop is converting your recordings for this version. Keep it open until this is
+          done.
         </p>
       </div>
     </div>

@@ -1,5 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, type KeyboardEvent } from 'react';
 import { Settings as SettingsType, KeybindAction } from '../../Models/types';
+import { SettingWarning } from './Rows';
+
 interface KeybindingsSectionProps {
   settings: SettingsType;
   updateSettings: (updates: Partial<SettingsType>) => void;
@@ -17,6 +19,8 @@ const getKeyName = (keyCode: number): string => {
     16: 'Shift',
     17: 'Ctrl',
     18: 'Alt',
+    19: 'Pause',
+    20: 'Caps Lock',
     27: 'Esc',
     32: 'Space',
     33: 'PgUp',
@@ -27,10 +31,17 @@ const getKeyName = (keyCode: number): string => {
     38: '↑',
     39: '→',
     40: '↓',
+    44: 'PrtSc',
     45: 'Insert',
     46: 'Delete',
     91: 'Win',
+    106: 'Num *',
+    107: 'Num +',
+    109: 'Num -',
+    110: 'Num .',
+    111: 'Num /',
     144: 'Num Lock',
+    145: 'Scroll Lock',
     186: ';',
     187: '=',
     188: ',',
@@ -69,115 +80,149 @@ const getVirtualKeyCode = (e: KeyboardEvent): number => {
 const getActionLabel = (action: KeybindAction): string => {
   switch (action) {
     case KeybindAction.CreateBookmark:
-      return 'Create Bookmark';
+      return 'Create bookmark';
     case KeybindAction.SaveReplayBuffer:
-      return 'Save Replay Buffer';
+      return 'Save replay buffer';
     case KeybindAction.ToggleRecording:
       return 'Start / stop full recording';
     case KeybindAction.TogglePreview:
-      return 'Toggle Recording Preview';
+      return 'Toggle recording preview';
     default:
       return action;
   }
 };
 
+const PRINT_SCREEN = 44;
+// Windows keeps combinations with its own key for itself.
+const isModifier = (key: number) => [16, 17, 18, 91, 92].includes(key);
+
+const getHeldModifiers = (event: KeyboardEvent): number[] => [
+  ...(event.ctrlKey ? [17] : []),
+  ...(event.altKey ? [18] : []),
+  ...(event.shiftKey ? [16] : []),
+];
+
+const formatKeys = (keys: number[]) => keys.map(getKeyName).join(' + ');
+
+// Keys that put a character in a text field: space, digits, letters, numpad and punctuation.
+const isTypingKey = (key: number) =>
+  key === 32 || (key >= 48 && key <= 90) || (key >= 96 && key <= 111) || (key >= 186 && key <= 222);
+
 export default function KeybindingsSection({ settings, updateSettings }: KeybindingsSectionProps) {
   const [capturing, setCapturing] = useState<number | null>(null);
   const [pressedKeys, setPressedKeys] = useState<number[]>([]);
 
-  useEffect(() => {
+  const updateKeybind = (index: number, change: Partial<(typeof settings.keybindings)[number]>) =>
+    updateSettings({
+      keybindings: settings.keybindings.map((keybind, i) =>
+        i === index ? { ...keybind, ...change } : keybind,
+      ),
+    });
+
+  const stopCapture = () => {
+    setCapturing(null);
+    setPressedKeys([]);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent) => {
     if (capturing === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Letting go of Ctrl first makes the main key repeat without it.
+    if (event.repeat) return;
+    const key = getVirtualKeyCode(event);
+    if (key === 27) stopCapture();
+    else setPressedKeys([...getHeldModifiers(event), ...(isModifier(key) ? [] : [key])]);
+  };
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      const keyCode = getVirtualKeyCode(e);
+  const handleKeyUp = (event: KeyboardEvent) => {
+    if (capturing === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const key = getVirtualKeyCode(event);
+    // Windows sends no keydown for Print Screen.
+    const keys = key === PRINT_SCREEN ? [...getHeldModifiers(event), key] : pressedKeys;
+    if (!isModifier(key) && keys.includes(key)) {
+      updateKeybind(capturing, { keys });
+      stopCapture();
+    } else if (keys.every(isModifier)) {
+      setPressedKeys(getHeldModifiers(event));
+    }
+  };
 
-      const keys: number[] = [];
-      if (e.ctrlKey) keys.push(17);
-      if (e.altKey) keys.push(18);
-      if (e.shiftKey) keys.push(16);
-
-      // Add the main key if it's not a modifier
-      if (keyCode !== 16 && keyCode !== 17 && keyCode !== 18) {
-        keys.push(keyCode);
-      }
-
-      setPressedKeys(keys);
-    };
-
-    const handleKeyUp = (e: KeyboardEvent) => {
-      e.preventDefault();
-      const keyCode = getVirtualKeyCode(e);
-
-      // Cancel on Escape
-      if (keyCode === 27) {
-        setCapturing(null);
-        setPressedKeys([]);
-        return;
-      }
-
-      // Save keybind if we have keys and released a non-modifier key
-      if (pressedKeys.length > 0 && keyCode !== 16 && keyCode !== 17 && keyCode !== 18) {
-        const updatedKeybindings = [...settings.keybindings];
-        updatedKeybindings[capturing] = {
-          ...updatedKeybindings[capturing],
-          keys: pressedKeys,
-        };
-        updateSettings({ keybindings: updatedKeybindings });
-        setCapturing(null);
-        setPressedKeys([]);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-    };
-  }, [capturing, pressedKeys, settings.keybindings, updateSettings]);
+  const getWarning = (index: number) => {
+    const { keys, enabled } = settings.keybindings[index];
+    if (!enabled) return null;
+    const signature = [...keys].sort().join();
+    const clash = settings.keybindings.find(
+      (other, i) => i !== index && other.enabled && [...other.keys].sort().join() === signature,
+    );
+    if (clash)
+      return `Also used for "${getActionLabel(clash.action)}". Give each action its own keys.`;
+    if (keys.some(isTypingKey) && !keys.includes(17) && !keys.includes(18))
+      return `${formatKeys(keys)} also triggers while you type. Add Ctrl or Alt.`;
+    return null;
+  };
 
   return (
-    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
-      <h2 className="text-xl font-semibold mb-4">Keyboard shortcuts</h2>
-      <div className="space-y-2">
-        {settings.keybindings.map((keybind, index) => (
-          <div
-            key={index}
-            className="flex items-center justify-between bg-base-200 rounded-lg py-2 px-3 border border-base-400 w-full max-w-2xl"
-          >
-            <label className="flex items-center gap-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={keybind.enabled}
-                onChange={(e) => {
-                  const updatedKeybindings = [...settings.keybindings];
-                  updatedKeybindings[index] = {
-                    ...updatedKeybindings[index],
-                    enabled: e.target.checked,
-                  };
-                  updateSettings({ keybindings: updatedKeybindings });
+    <section>
+      <h3>Keyboard shortcuts</h3>
+      <p className="setting-help">
+        These work in every app. Select a shortcut and press the new keys. Esc cancels.
+      </p>
+      <div className="setting-rows">
+        {settings.keybindings.map((keybind, index) => {
+          const label = getActionLabel(keybind.action);
+          const isCapturing = capturing === index;
+          const warning = getWarning(index);
+          return (
+            <div key={index} className="setting-row setting-row-toggle">
+              <label className="setting-label flex cursor-pointer items-center gap-3">
+                <input
+                  type="checkbox"
+                  checked={keybind.enabled}
+                  onChange={(e) => updateKeybind(index, { enabled: e.target.checked })}
+                  className="checkbox checkbox-primary checkbox-sm"
+                />
+                {label}
+              </label>
+              <button
+                type="button"
+                className={`keybind-button ${isCapturing ? 'is-capturing' : ''} ${keybind.enabled ? '' : 'text-screen-muted'}`}
+                aria-label={
+                  isCapturing
+                    ? undefined
+                    : `Change shortcut for ${label}: ${formatKeys(keybind.keys)}`
+                }
+                onClick={() => {
+                  if (isCapturing) stopCapture();
+                  else {
+                    setPressedKeys([]);
+                    setCapturing(index);
+                  }
                 }}
-                className="checkbox checkbox-primary"
-              />
-              <span className="font-medium">{getActionLabel(keybind.action)}</span>
-            </label>
-
-            <button
-              className={`kbd kbd-md cursor-pointer min-w-[120px] transition-all hover:bg-base-300 outline-none h-10 ${capturing === index ? 'animate-pulse bg-base-300' : ''}`}
-              onClick={() => {
-                setCapturing(index);
-                setPressedKeys([]);
-              }}
-            >
-              {capturing === index
-                ? 'Press Keys...'
-                : keybind.keys.map((key) => getKeyName(key)).join(' + ')}
-            </button>
-          </div>
-        ))}
+                onKeyDown={handleKeyDown}
+                onKeyUp={handleKeyUp}
+                // Clicking elsewhere or switching windows cancels.
+                onBlur={stopCapture}
+              >
+                {!isCapturing
+                  ? formatKeys(keybind.keys) || 'Not set'
+                  : pressedKeys.length === 0
+                    ? 'Press keys…'
+                    : `${formatKeys(pressedKeys)}${pressedKeys.every(isModifier) ? ' + …' : ''}`}
+              </button>
+              {isCapturing && pressedKeys.length > 0 && pressedKeys.every(isModifier) ? (
+                <p className="setting-help setting-row-wide" role="status">
+                  Add a key that is not Ctrl, Alt or Shift.
+                </p>
+              ) : (
+                warning && <SettingWarning>{warning}</SettingWarning>
+              )}
+            </div>
+          );
+        })}
       </div>
-    </div>
+    </section>
   );
 }

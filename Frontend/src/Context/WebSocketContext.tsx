@@ -46,7 +46,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         const data: WebSocketMessage = JSON.parse(event.data);
         // Both of these arrive several times a second while recording.
         if (data.method !== 'RecordingPreviewFrame' && data.method !== 'SystemAudioLevel') {
-          console.log('WebSocket message received:', data);
+          // Name only: a logged object stays in memory, and State can carry the whole library.
+          console.log('WebSocket message received:', data.method);
         }
 
         // Handle version check
@@ -79,6 +80,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         console.error('Failed to parse WebSocket message:', error);
       }
     },
+    // onMessage handles everything; without this the hook also stores each message in state
+    // and re-renders this provider for it.
+    filter: () => false,
     shouldReconnect: () => {
       console.log('WebSocket closed, will attempt to reconnect');
       return true;
@@ -93,8 +97,6 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     },
   });
 
-  // Memoized: SettingsProvider subscribes to this context, so a fresh object on
-  // every render would re-render the whole app on each provider render.
   const isConnected = readyState === ReadyState.OPEN;
   const contextValue = useMemo(() => ({ isConnected }), [isConnected]);
 

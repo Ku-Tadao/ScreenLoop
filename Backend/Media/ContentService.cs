@@ -17,7 +17,54 @@ namespace ScreenLoop.Backend.Media
             WriteIndented = true
         };
 
-        public static async Task CreateMetadataFile(string filePath, Content.ContentType type, string game, List<Bookmark>? bookmarks = null, string? title = null, DateTime? createdAt = null, int? igdbId = null, bool isImported = false, List<string>? audioTrackNames = null, bool isFavorite = false)
+        // Bookmarks, renames and favorites arrive on their own threads and each rewrites the
+        // whole file, so an unguarded pair would lose one of the two changes.
+        private static readonly SemaphoreSlim _metadataLock = new(1, 1);
+
+        /// <summary>Goes up with every edit, so a library load can tell that it may have read an older version.</summary>
+        public static int MetadataEdits => Volatile.Read(ref _metadataEdits);
+        private static int _metadataEdits;
+
+        /// <summary>
+        /// Writes to a temporary file and swaps it in, so a crash or a full disk leaves the
+        /// previous metadata intact instead of a half-written file.
+        /// </summary>
+        private static async Task WriteMetadata(string metadataFilePath, Content content)
+        {
+            // Not ".json": the library loader reads every one of those.
+            string tempPath = metadataFilePath + ".tmp";
+            try
+            {
+                await using (var stream = File.Create(tempPath))
+                {
+                    await JsonSerializer.SerializeAsync(stream, content, _jsonOptions);
+                    stream.Flush(flushToDisk: true);
+                }
+
+                for (int attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        File.Move(tempPath, metadataFilePath, true);
+                        return;
+                    }
+                    catch (Exception ex) when (attempt < 20 && ex is IOException or UnauthorizedAccessException)
+                    {
+                        // The library loader has the old file open for a moment.
+                        await Task.Delay(25);
+                    }
+                }
+            }
+            finally
+            {
+                File.Delete(tempPath);
+            }
+        }
+
+        /// <summary>
+        /// Writes the metadata of a video. Returns false when that failed.
+        /// </summary>
+        public static async Task<bool> CreateMetadataFile(string filePath, Content.ContentType type, string game, List<Bookmark>? bookmarks = null, string? title = null, DateTime? createdAt = null, int? igdbId = null, bool isImported = false, List<string>? audioTrackNames = null, bool isFavorite = false)
         {
             bookmarks ??= [];
             filePath = PathUtils.Normalize(filePath);
@@ -28,7 +75,7 @@ namespace ScreenLoop.Backend.Media
                 if (!File.Exists(filePath))
                 {
                     Log.Information($"Video file not found: {filePath}");
-                    return;
+                    return false;
                 }
 
                 // Get the directory and file name
@@ -64,19 +111,28 @@ namespace ScreenLoop.Backend.Media
                     IsFavorite = isFavorite
                 };
 
-                string metadataJson = JsonSerializer.Serialize(metadataContent, _jsonOptions);
-
-                await File.WriteAllTextAsync(metadataFilePath, metadataJson);
+                await _metadataLock.WaitAsync();
+                try
+                {
+                    await WriteMetadata(metadataFilePath, metadataContent);
+                }
+                finally
+                {
+                    _metadataLock.Release();
+                }
                 Log.Information($"Metadata file created at: {metadataFilePath}");
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Error($"Error creating metadata file: {ex.Message}");
+                return false;
             }
         }
 
         public static async Task<Content?> UpdateMetadataFile(string metadataFilePath, Action<Content> updateAction)
         {
+            await _metadataLock.WaitAsync();
             try
             {
                 if (!File.Exists(metadataFilePath))
@@ -98,10 +154,8 @@ namespace ScreenLoop.Backend.Media
                 // Apply the update
                 updateAction(content);
 
-                // Serialize and write back
-                string updatedJson = JsonSerializer.Serialize(content, _jsonOptions);
-
-                await File.WriteAllTextAsync(metadataFilePath, updatedJson);
+                await WriteMetadata(metadataFilePath, content);
+                Interlocked.Increment(ref _metadataEdits);
 
                 return content;
             }
@@ -109,6 +163,10 @@ namespace ScreenLoop.Backend.Media
             {
                 Log.Error($"Error updating metadata file {metadataFilePath}: {ex.Message}");
                 return null;
+            }
+            finally
+            {
+                _metadataLock.Release();
             }
         }
 
@@ -146,7 +204,6 @@ namespace ScreenLoop.Backend.Media
 
         public static async Task CreateWaveformFile(string videoFilePath, Content.ContentType type)
         {
-            string? tempPcmPath = null;
             string? waveformJsonPathTemp = null;
             try
             {
@@ -170,51 +227,37 @@ namespace ScreenLoop.Backend.Media
                     Directory.CreateDirectory(waveformFolderPath);
                 }
 
-                tempPcmPath = PathUtils.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.pcm");
                 waveformJsonPathTemp = PathUtils.Combine(waveformFolderPath, $"{contentFileName}.peaks.temp.json");
                 string waveformJsonPath = PathUtils.Combine(waveformFolderPath, $"{contentFileName}.peaks.json");
 
                 // Decode audio to raw mono 16-bit PCM at a modest sample rate for efficiency.
-                // Probe the file for its audio track count so multi-track recordings can be
-                // mixed together rather than ffmpeg silently picking just one stream.
-                int sampleRate = 11025;
+                // A ScreenLoop recording starts with the Full Mix, which already holds the other
+                // tracks. Other multi-track videos are mixed here, rather than ffmpeg silently
+                // picking just one stream.
+                const int sampleRate = 11025;
+                const int samplesPerPixel = 221; // ~50 columns per second
                 var audioTrackNames = await Mp4BoxReader.ReadAudioTrackNamesAsync(videoFilePath);
-                int audioStreamCount = audioTrackNames?.Count ?? 1;
-                await FFmpegService.ExtractPcmAudio(videoFilePath, tempPcmPath, sampleRate, audioStreamCount);
+                int audioStreamCount = audioTrackNames == null || audioTrackNames[0] == "Full Mix" ? 1 : audioTrackNames.Count;
 
-                if (!File.Exists(tempPcmPath))
+                // Min/max pairs as 8-bit integers, similar to audiowaveform output
+                var data = new List<int>();
+                await FFmpegService.ExtractPcmAudio(videoFilePath, async (pcm, token) =>
                 {
-                    Log.Error("PCM extraction did not produce output file.");
-                    return;
-                }
+                    // Whole columns only, so each read can be reduced on its own.
+                    byte[] buffer = new byte[samplesPerPixel * sizeof(short) * 256];
+                    int read;
+                    do
+                    {
+                        read = await pcm.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, token);
+                        AddPeaks(buffer.AsSpan(0, read), samplesPerPixel, data);
+                    }
+                    while (read == buffer.Length);
+                }, sampleRate, audioStreamCount);
 
-                // Read PCM and compute min/max pairs as 8-bit integers similar to audiowaveform output
-                byte[] pcmBytes = await File.ReadAllBytesAsync(tempPcmPath);
-                int totalSamples = pcmBytes.Length / 2; // 16-bit mono
-                if (totalSamples == 0)
+                if (data.Count == 0)
                 {
                     Log.Warning("No audio samples found when generating waveform peaks.");
-                    var emptyJson = new
-                    {
-                        version = 2,
-                        channels = 1,
-                        sample_rate = sampleRate,
-                        samples_per_pixel = 1,
-                        bits = 8,
-                        length = 0,
-                        data = Array.Empty<int>()
-                    };
-                    await File.WriteAllTextAsync(waveformJsonPathTemp, JsonSerializer.Serialize(emptyJson));
-                    File.Move(waveformJsonPathTemp, waveformJsonPath, true);
-                    return;
                 }
-
-                // Aim for ~50 pixel columns per second; each column contributes two values (min,max)
-                double columnsPerSecond = 50.0;
-                int columns = Math.Max(1, (int)Math.Round((totalSamples / (double)sampleRate) * columnsPerSecond));
-                int samplesPerPixel = Math.Max(1, (int)Math.Ceiling(totalSamples / (double)columns));
-
-                List<int> data = ComputePeaks(pcmBytes, totalSamples, samplesPerPixel, columns);
 
                 var wrapper = new
                 {
@@ -238,7 +281,6 @@ namespace ScreenLoop.Backend.Media
             }
             finally
             {
-                try { if (tempPcmPath != null) File.Delete(tempPcmPath); } catch { }
                 try { if (waveformJsonPathTemp != null) File.Delete(waveformJsonPathTemp); } catch { }
             }
         }
@@ -247,14 +289,13 @@ namespace ScreenLoop.Backend.Media
         /// Reduces raw 16-bit mono PCM to min/max pairs per waveform column, scaled to 8-bit.
         /// Kept out of the async method so the sample span can be reinterpreted in place.
         /// </summary>
-        private static List<int> ComputePeaks(byte[] pcmBytes, int totalSamples, int samplesPerPixel, int columns)
+        private static void AddPeaks(ReadOnlySpan<byte> pcmBytes, int samplesPerPixel, List<int> data)
         {
-            var data = new List<int>(columns * 2);
-            ReadOnlySpan<short> samples = MemoryMarshal.Cast<byte, short>(pcmBytes.AsSpan(0, totalSamples * 2));
+            ReadOnlySpan<short> samples = MemoryMarshal.Cast<byte, short>(pcmBytes);
 
-            for (int i = 0; i < totalSamples; i += samplesPerPixel)
+            for (int i = 0; i < samples.Length; i += samplesPerPixel)
             {
-                int end = Math.Min(totalSamples, i + samplesPerPixel);
+                int end = Math.Min(samples.Length, i + samplesPerPixel);
                 short min16 = short.MaxValue;
                 short max16 = short.MinValue;
                 for (int s = i; s < end; s++)
@@ -272,8 +313,6 @@ namespace ScreenLoop.Backend.Media
                 data.Add(min8);
                 data.Add(max8);
             }
-
-            return data;
         }
 
         public static async Task<TimeSpan> GetVideoDurationAsync(string videoFilePath)
@@ -420,21 +459,22 @@ namespace ScreenLoop.Backend.Media
                     Log.Warning($"Waveform file not found: {waveformFilePath}");
                 }
             }
-            catch (UnauthorizedAccessException ex)
-            {
-                Log.Error($"Access denied while deleting files: {ex.Message}");
-            }
-            catch (IOException ex)
-            {
-                Log.Error($"I/O error while deleting files: {ex.Message}");
-            }
             catch (Exception ex)
             {
-                Log.Error($"Unexpected error while deleting clip: {ex.Message}");
+                Log.Error(ex, "Error while deleting {FilePath}", filePath);
+                if (sendToFrontend)
+                {
+                    await MessageService.ShowModal("Delete failed", $"The video could not be deleted: {ex.Message}", "error");
+                }
             }
             finally
             {
-                await SettingsService.LoadContentFromFolderIntoState(sendToFrontend);
+                // Callers that delete in bulk reload once when they are done: a reload reads
+                // every metadata file again.
+                if (sendToFrontend)
+                {
+                    await SettingsService.LoadContentFromFolderIntoState();
+                }
             }
         }
 
@@ -486,7 +526,7 @@ namespace ScreenLoop.Backend.Media
                 contentItem.IsFavorite = updated.IsFavorite;
             }
 
-            await SettingsService.LoadContentFromFolderIntoState(true);
+            await MessageService.SendStateToFrontend("Updated favorite");
             Log.Information($"Favorite set to {updated.IsFavorite} for {fileName}");
         }
 
@@ -721,10 +761,12 @@ namespace ScreenLoop.Backend.Media
 
                     Log.Information($"Updated title for {fileName} to '{newTitle}' in metadata file: {metadataFilePath}");
 
-                    // Reload content from disk to update in-memory state
-                    await SettingsService.LoadContentFromFolderIntoState(true);
+                    var contentItem = AppState.Instance.Content.FirstOrDefault(c => c.FileName == fileName && c.Type == contentType);
+                    if (contentItem != null)
+                    {
+                        contentItem.Title = newTitle;
+                    }
 
-                    // Refresh the content in the frontend
                     await MessageService.SendStateToFrontend("Renamed content");
                 }
                 else

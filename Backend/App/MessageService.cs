@@ -2,7 +2,6 @@ using System.Net.WebSockets;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Nodes;
 using Serilog;
 using System.Diagnostics;
 using ScreenLoop.Backend.Services;
@@ -10,6 +9,7 @@ using ScreenLoop.Backend.Core.Models;
 using ScreenLoop.Backend.Media;
 using ScreenLoop.Backend.Utils;
 using ScreenLoop.Backend.Recorder;
+using ScreenLoop.Backend.Windows.Storage;
 
 namespace ScreenLoop.Backend.App
 {
@@ -36,6 +36,9 @@ namespace ScreenLoop.Backend.App
         private static string? trustedOrigin;
         private static int stateSendRunning;
         private static int stateSendPending;
+        private static int stateResyncRequested;
+        private static JsonElement? sentState;
+        private static WebSocket? sentStateSocket;
         private static int orphanScanStarted;
         private static int audioLevelSendRunning;
         private static readonly JsonSerializerOptions jsonOptions = new JsonSerializerOptions
@@ -53,17 +56,9 @@ namespace ScreenLoop.Backend.App
 
         public static async Task HandleMessage(string message)
         {
-            Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
             if (string.IsNullOrEmpty(message))
             {
                 Log.Information("Received empty message.");
-                return;
-            }
-
-            // Handle heartbeat ping (plain string, not JSON)
-            if (message == "ping")
-            {
-                await SendFrontendMessage("pong", new { });
                 return;
             }
 
@@ -88,6 +83,8 @@ namespace ScreenLoop.Backend.App
                         return;
                     }
 
+                    Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
+
                     switch (method)
                     {
                         case "ToggleFullscreen":
@@ -105,10 +102,6 @@ namespace ScreenLoop.Backend.App
                                 }
                             }
                             break;
-                        case "Login":
-                        case "Logout":
-                            Log.Information("{Method} ignored because ScreenLoop is local-only.", method);
-                            break;
                         case "CancelClip":
                             if (root.TryGetProperty("Parameters", out var cancelClipParams) &&
                                 cancelClipParams.TryGetProperty("id", out var clipId))
@@ -120,26 +113,17 @@ namespace ScreenLoop.Backend.App
                             var clipParameters = CloneParameters();
                             _ = Task.Run(() => HandleCreateClip(clipParameters));
                             break;
-                        case "CreateAiClip":
-                            Log.Information("CreateAiClip ignored because cloud highlight generation has been removed.");
-                            break;
                         case "CompressVideo":
                             var compressParameters = CloneParameters();
                             _ = Task.Run(() => HandleCompressVideo(compressParameters));
                             break;
                         case "ApplyUpdate":
-                            UpdateService.ApplyUpdate();
+                            // Waits for OBS to stop, which must not freeze the window.
+                            _ = Task.Run(UpdateService.ApplyUpdate);
                             break;
                         case "CheckForUpdates":
                             Log.Information("CheckForUpdates command received.");
                             _ = Task.Run(UpdateService.UpdateAppIfNecessary);
-                            break;
-                        case "AddToWhitelist":
-                        case "RemoveFromWhitelist":
-                        case "AddToBlacklist":
-                        case "RemoveFromBlacklist":
-                        case "MoveGame":
-                            Log.Information("{Method} ignored because game detection has been removed.", method);
                             break;
                         case "DeleteContent":
                             var deleteContentParameters = CloneParameters();
@@ -152,12 +136,6 @@ namespace ScreenLoop.Backend.App
                         case "ToggleFavorite":
                             var favoriteParameters = CloneParameters();
                             _ = Task.Run(() => ContentService.ToggleFavorite(favoriteParameters));
-                            break;
-                        case "UploadContent":
-                            Log.Information("UploadContent ignored because ScreenLoop is local-only.");
-                            break;
-                        case "CancelUpload":
-                            Log.Information("CancelUpload ignored because ScreenLoop is local-only.");
                             break;
                         case "OpenFileLocation":
                             root.TryGetProperty("Parameters", out JsonElement openFileLocationParameterElement);
@@ -236,9 +214,6 @@ namespace ScreenLoop.Backend.App
                                 Log.Warning("No log files found in the ScreenLoop directory");
                             }
                             break;
-                        case "SelectGameExecutable":
-                            Log.Information("SelectGameExecutable ignored because game detection has been removed.");
-                            break;
                         case "StartRecording":
                             if (AppState.Instance.Recording != null || AppState.Instance.PreRecording != null)
                             {
@@ -265,6 +240,7 @@ namespace ScreenLoop.Backend.App
                         case "NewConnection":
                             Log.Information("NewConnection command received.");
                             await SendSettingsToFrontend("New connection");
+                            Interlocked.Exchange(ref stateResyncRequested, 1);
                             await SendStateToFrontend("New connection");
 
                             // Get current version
@@ -279,12 +255,22 @@ namespace ScreenLoop.Backend.App
                                 });
                             }
 
-                            _ = Task.Run(UpdateService.GetReleaseNotes);
+                            await UpdateService.AnnounceReadyUpdate();
+                            _ = Task.Run(async () =>
+                            {
+                                await UpdateService.GetReleaseNotes();
+                                await UpdateService.ShowReleaseNotesAfterUpdate();
+                            });
 
                             // Report a media-server startup failure now that there is a UI to show it in.
                             if (Api.ContentServer.StartupError != null)
                             {
                                 await ShowModal("Local server unavailable", Api.ContentServer.StartupError, "error");
+                            }
+
+                            if (!Program.FoldersReady.IsCompleted)
+                            {
+                                await ShowModal("Recordings folder unavailable", StorageService.FolderUnavailableMessage, "error");
                             }
 
                             // Scan for recordings whose metadata went missing. This runs on the
@@ -523,6 +509,7 @@ namespace ScreenLoop.Backend.App
 
             // Use bulk update to prevent multiple frontend updates
             Settings.Instance._isBulkUpdating = true;
+            int failedCount = 0;
             try
             {
                 foreach (var item in itemsElement.EnumerateArray())
@@ -541,7 +528,7 @@ namespace ScreenLoop.Backend.App
                             if (content != null && !string.IsNullOrEmpty(content.FilePath))
                             {
                                 await ContentService.DeleteContent(content.FilePath, contentType, sendToFrontend: false);
-                                Log.Information($"Deleted content: {fileName}");
+                                if (File.Exists(content.FilePath)) failedCount++;
                             }
                             else
                             {
@@ -560,6 +547,11 @@ namespace ScreenLoop.Backend.App
                 Settings.Instance._isBulkUpdating = false;
                 // Reload content and send single update to frontend
                 await SettingsService.LoadContentFromFolderIntoState(true);
+            }
+
+            if (failedCount > 0)
+            {
+                await ShowModal("Delete failed", $"{failedCount} {(failedCount == 1 ? "video" : "videos")} could not be deleted. Another app may be using the file.", "error");
             }
         }
 
@@ -666,78 +658,15 @@ namespace ScreenLoop.Backend.App
 
             Log.Information("WebSocket server started at ws://localhost:44030/");
 
-            try
-            {
-                while (true)
-                {
-                    HttpListenerContext context = await listener.GetContextAsync();
-
-                    if (context.Request.IsWebSocketRequest)
-                    {
-                        if (!IsTrustedOrigin(context.Request.Headers["Origin"]))
-                        {
-                            Log.Warning("Rejected WebSocket connection from untrusted origin {Origin}", context.Request.Headers["Origin"] ?? "<missing>");
-                            context.Response.StatusCode = (int)HttpStatusCode.Forbidden;
-                            context.Response.Close();
-                            continue;
-                        }
-
-                        Log.Information("Received WebSocket connection request");
-
-                        // Close the current WebSocket if already active
-                        if (activeWebSocket != null && activeWebSocket.State == WebSocketState.Open)
-                        {
-                            await activeWebSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "New connection", CancellationToken.None);
-                            Log.Information("Closed previous WebSocket connection.");
-                        }
-
-                        HttpListenerWebSocketContext wsContext = await context.AcceptWebSocketAsync(null);
-                        activeWebSocket = wsContext.WebSocket;
-
-                        Log.Information("WebSocket connection established");
-                        await HandleWebSocketAsync(activeWebSocket);
-                    }
-                    else
-                    {
-                        Log.Information("Invalid request: Not a WebSocket request");
-                        context.Response.StatusCode = 400;
-                        context.Response.Close();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Information($"Exception in StartWebsocket: {ex.Message}");
-                if (ex.StackTrace != null)
-                {
-                    Log.Information(ex.StackTrace);
-                }
-            }
-        }
-
-        // Old frontends still target ws://localhost:5000/ from the previous port. Pushing AppVersion forces a reload via the version-mismatch path in WebSocketContext.tsx.
-        public static async Task StartLegacyPortFallback()
-        {
-            HttpListener listener = new HttpListener();
-            listener.Prefixes.Add("http://localhost:5000/");
-            try
-            {
-                listener.Start();
-            }
-            catch (Exception ex)
-            {
-                Log.Warning($"Legacy port 5000 fallback could not start: {ex.Message}");
-                return;
-            }
-            Log.Information("Legacy fallback listening on ws://localhost:5000/ (version-mismatch trigger only)");
-
             while (true)
             {
                 try
                 {
                     HttpListenerContext context = await listener.GetContextAsync();
+
                     if (!context.Request.IsWebSocketRequest)
                     {
+                        Log.Information("Invalid request: Not a WebSocket request");
                         context.Response.StatusCode = 400;
                         context.Response.Close();
                         continue;
@@ -745,37 +674,33 @@ namespace ScreenLoop.Backend.App
 
                     if (!IsTrustedOrigin(context.Request.Headers["Origin"]))
                     {
-                        Log.Warning("Rejected legacy WebSocket connection from untrusted origin {Origin}", context.Request.Headers["Origin"] ?? "<missing>");
+                        Log.Warning("Rejected WebSocket connection from untrusted origin {Origin}", context.Request.Headers["Origin"] ?? "<missing>");
                         context.Response.StatusCode = (int)HttpStatusCode.Forbidden;
                         context.Response.Close();
                         continue;
                     }
 
-                    HttpListenerWebSocketContext wsContext = await context.AcceptWebSocketAsync(null);
-                    WebSocket socket = wsContext.WebSocket;
+                    WebSocket socket = (await context.AcceptWebSocketAsync(null)).WebSocket;
 
-                    string version = UpdateService.UpdateManager.CurrentVersion?.ToString() ?? "0.0.0";
-                    var payload = new { method = "AppVersion", content = new { version } };
-                    byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(payload, jsonOptions);
+                    // There is one window, so the newest connection wins. The old one is usually
+                    // half-open by now: aborting it also frees a send stuck on it, which would
+                    // otherwise keep the send lock from the new connection.
+                    WebSocket? previous = activeWebSocket;
+                    activeWebSocket = socket;
+                    if (previous != null)
+                    {
+                        previous.Abort();
+                        Log.Information("Replaced the previous WebSocket connection.");
+                    }
 
-                    try
-                    {
-                        await socket.SendAsync(buffer, WebSocketMessageType.Text, true, CancellationToken.None);
-                        await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Port moved - reload", CancellationToken.None);
-                        Log.Information("Legacy port: pushed AppVersion to old frontend and closed.");
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Warning($"Legacy port send failed: {ex.Message}");
-                    }
-                    finally
-                    {
-                        socket.Dispose();
-                    }
+                    Log.Information("WebSocket connection established");
+                    _ = HandleWebSocketAsync(socket);
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"Legacy port loop error: {ex.Message}");
+                    // One failed handshake must not end the server: the UI would never reconnect.
+                    Log.Error(ex, "Failed to accept a WebSocket connection");
+                    await Task.Delay(500);
                 }
             }
         }
@@ -798,7 +723,7 @@ namespace ScreenLoop.Backend.App
 
                         if (messageBuffer.Length + result.Count > maxMessageBytes)
                         {
-                            await webSocket.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Message exceeds 1 MB", CancellationToken.None);
+                            await CloseSocket(webSocket, WebSocketCloseStatus.MessageTooBig, "Message exceeds 1 MB");
                             return;
                         }
 
@@ -809,11 +734,11 @@ namespace ScreenLoop.Backend.App
                     if (result.MessageType == WebSocketMessageType.Close)
                     {
                         Log.Information("Client initiated WebSocket closure.");
-                        await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Client initiated closure", CancellationToken.None);
+                        await CloseSocket(webSocket, WebSocketCloseStatus.NormalClosure, "Client initiated closure");
                     }
                     else if (result.MessageType != WebSocketMessageType.Text)
                     {
-                        await webSocket.CloseAsync(WebSocketCloseStatus.InvalidMessageType, "Text messages only", CancellationToken.None);
+                        await CloseSocket(webSocket, WebSocketCloseStatus.InvalidMessageType, "Text messages only");
                         return;
                     }
                     else
@@ -845,40 +770,53 @@ namespace ScreenLoop.Backend.App
             }
             finally
             {
-                if (webSocket.State != WebSocketState.Closed && webSocket.State != WebSocketState.Aborted)
-                {
-                    await webSocket.CloseAsync(WebSocketCloseStatus.InternalServerError, "Server-side error", CancellationToken.None);
-                }
+                Interlocked.CompareExchange(ref activeWebSocket, null, webSocket);
+                webSocket.Dispose();
                 Log.Information("WebSocket connection closed.");
             }
         }
 
-        public static async Task SendFrontendMessage(string method, object content)
+        private static async Task CloseSocket(WebSocket webSocket, WebSocketCloseStatus status, string description)
+        {
+            // Bounded, because a peer that is already gone never answers the close handshake.
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await sendLock.WaitAsync(timeout.Token);
+            try
+            {
+                await webSocket.CloseAsync(status, description, timeout.Token);
+            }
+            finally
+            {
+                sendLock.Release();
+            }
+        }
+
+        public static Task SendFrontendMessage(string method, object content) =>
+            TrySendMessage(activeWebSocket, method, content);
+
+        private static async Task<bool> TrySendMessage(WebSocket? webSocket, string method, object content)
         {
             // State is resynchronized by NewConnection. Do not queue messages while the
             // window is closed/minimized, otherwise periodic state producers can build a
             // many-minute backlog behind the send lock.
-            if (activeWebSocket?.State != WebSocketState.Open)
-                return;
+            if (webSocket?.State != WebSocketState.Open)
+                return false;
 
             await sendLock.WaitAsync();
             try
             {
-                if (activeWebSocket?.State == WebSocketState.Open)
-                {
-                    var message = new { method, content };
-                    byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(message, jsonOptions);
-                    await activeWebSocket.SendAsync(
-                        buffer,
-                        WebSocketMessageType.Text,
-                        endOfMessage: true,
-                        cancellationToken: CancellationToken.None
-                    );
-                }
+                if (webSocket.State != WebSocketState.Open)
+                    return false;
+
+                // Serialized inside the lock so the last message on the wire is also the newest.
+                byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(new { method, content }, jsonOptions);
+                await webSocket.SendAsync(buffer, WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+                return true;
             }
             catch (Exception ex)
             {
                 Log.Error($"Error sending message: {ex.Message}");
+                return false;
             }
             finally
             {
@@ -909,13 +847,11 @@ namespace ScreenLoop.Backend.App
 
         public static async Task SendSettingsToFrontend(string cause)
         {
-            if (!Program.hasLoadedInitialSettings || Settings.Instance._isBulkUpdating)
+            if (!Program.hasLoadedInitialSettings || Settings.Instance._isBulkUpdating || activeWebSocket == null)
                 return;
 
             Log.Information("Sending settings to frontend ({Cause})", cause);
-            var frontendSettings = JsonSerializer.SerializeToNode(Settings.Instance, jsonOptions)?.AsObject();
-            frontendSettings?.Remove("auth");
-            await SendFrontendMessage("Settings", frontendSettings ?? new JsonObject());
+            await SendFrontendMessage("Settings", Settings.Instance);
         }
 
         /// <summary>
@@ -942,12 +878,15 @@ namespace ScreenLoop.Backend.App
             }
         }
 
+        /// <summary>
+        /// Sends the state properties that changed since the last send. The frontend merges them
+        /// into what it has, and a new connection starts from nothing, so it gets all of them.
+        /// </summary>
         public static async Task SendStateToFrontend(string cause)
         {
             if (!Program.hasLoadedInitialSettings || Settings.Instance._isBulkUpdating)
                 return;
 
-            Log.Information("Sending state to frontend ({Cause})", cause);
             Interlocked.Exchange(ref stateSendPending, 1);
             if (Interlocked.CompareExchange(ref stateSendRunning, 1, 0) != 0)
                 return;
@@ -957,7 +896,7 @@ namespace ScreenLoop.Backend.App
                 do
                 {
                     Interlocked.Exchange(ref stateSendPending, 0);
-                    await SendFrontendMessage("State", AppState.Instance);
+                    await SendStateChanges(cause);
                 }
                 while (Interlocked.CompareExchange(ref stateSendPending, 0, 1) == 1);
             }
@@ -968,6 +907,40 @@ namespace ScreenLoop.Backend.App
                 // the loop check but before the running flag was released.
                 if (Interlocked.CompareExchange(ref stateSendPending, 0, 1) == 1)
                     _ = SendStateToFrontend("Coalesced state update");
+            }
+        }
+
+        // Only ever runs once at a time (stateSendRunning), so sentState needs no lock.
+        private static async Task SendStateChanges(string cause)
+        {
+            // An unread library looks like an empty one, and the UI would show it as such.
+            await SettingsService.ContentLoaded;
+
+            WebSocket? webSocket = activeWebSocket;
+            if (webSocket?.State != WebSocketState.Open)
+                return;
+
+            try
+            {
+                if (Interlocked.Exchange(ref stateResyncRequested, 0) == 1 || webSocket != sentStateSocket)
+                {
+                    sentState = null;
+                    sentStateSocket = webSocket;
+                }
+
+                // Compared as JSON because content items are edited in place.
+                JsonElement state = JsonSerializer.SerializeToElement(AppState.Instance, jsonOptions);
+                var changes = StateDiff.GetChanges(sentState, state);
+                if (changes.Count == 0)
+                    return;
+
+                Log.Information("Sending state to frontend ({Cause}): {Properties}", cause, string.Join(", ", changes.Keys));
+                if (await TrySendMessage(webSocket, "State", changes))
+                    sentState = state;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to send state to frontend");
             }
         }
 

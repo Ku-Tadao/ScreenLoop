@@ -1,6 +1,6 @@
 import { createContext, useContext, ReactNode, useState, useEffect } from 'react';
 
-interface CompressionProgress {
+export interface CompressionProgress {
   filePath: string;
   progress: number;
   status: 'compressing' | 'done' | 'error' | 'skipped';
@@ -9,7 +9,6 @@ interface CompressionProgress {
 
 interface CompressionContextType {
   compressionProgress: Record<string, CompressionProgress>;
-  isCompressing: (filePath: string) => boolean;
 }
 
 const CompressionContext = createContext<CompressionContextType | undefined>(undefined);
@@ -52,13 +51,8 @@ export function CompressionProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const isCompressing = (filePath: string) => {
-    const progress = compressionProgress[filePath];
-    return progress?.status === 'compressing';
-  };
-
   return (
-    <CompressionContext.Provider value={{ compressionProgress, isCompressing }}>
+    <CompressionContext.Provider value={{ compressionProgress }}>
       {children}
     </CompressionContext.Provider>
   );

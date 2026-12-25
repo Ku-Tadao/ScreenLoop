@@ -1,4 +1,3 @@
-import { HelpCircle } from 'lucide-react';
 import DropdownSelect from '../DropdownSelect';
 import {
   Settings as SettingsType,
@@ -8,6 +7,8 @@ import {
 } from '../../Models/types';
 import { sendMessageToBackend } from '../../Utils/MessageUtils';
 import { useAppState } from '../../Context/AppStateContext';
+import { RadioGroup, SettingRow, SettingToggle, SettingWarning } from './Rows';
+import { useDraftNumber } from './useDraftNumber';
 
 interface VideoSettingsSectionProps {
   settings: SettingsType;
@@ -15,17 +16,33 @@ interface VideoSettingsSectionProps {
 }
 
 const presets: Array<{
-  id: VideoQualityPreset;
+  value: VideoQualityPreset;
   label: string;
   description: string;
 }> = [
-  { id: 'low', label: 'Small file', description: '720p · 30 fps' },
-  { id: 'standard', label: 'Standard', description: '1080p · 60 fps' },
-  { id: 'high', label: 'High quality', description: 'Up to 1440p · 60 fps' },
-  { id: 'custom', label: 'Custom', description: 'Choose recording settings' },
+  { value: 'low', label: 'Small file', description: '720p · 30 fps' },
+  { value: 'standard', label: 'Standard', description: '1080p · 60 fps' },
+  { value: 'high', label: 'High quality', description: 'Up to 1440p · 60 fps' },
+  { value: 'custom', label: 'Custom', description: 'Your own settings' },
 ];
 
-const fpsOptions = [10, 20, 30, 60, 90, 120];
+const resolutions = [
+  { value: '720p', label: '720p (HD)', height: 720 },
+  { value: '1080p', label: '1080p (Full HD)', height: 1080 },
+  { value: '1440p', label: '1440p (QHD)', height: 1440 },
+  { value: '4K', label: '4K (UHD)', height: 2160 },
+];
+
+const bitrates = [
+  400, 500, 600, 800, 1000, 1500, 2500, 4000, 6000, 9000, 12000, 18000, 24000, 35000, 50000, 70000,
+];
+
+const MIN_BUFFER_SECONDS = 5;
+const MAX_BUFFER_SECONDS = 3600;
+
+// Puts a saved value that is not a standard choice in its place instead of hiding it.
+const withSaved = (choices: number[], saved: number) =>
+  choices.includes(saved) ? choices : [...choices, saved].sort((a, b) => a - b);
 
 function getBufferMaxSizeMb(settings: SettingsType, updates: Partial<SettingsType> = {}) {
   const next = { ...settings, ...updates };
@@ -34,15 +51,21 @@ function getBufferMaxSizeMb(settings: SettingsType, updates: Partial<SettingsTyp
   return Math.max(128, Math.ceil(estimatedVideoMb * 1.15 + 32));
 }
 
+const formatMb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+
+const formatLength = (seconds: number) =>
+  [seconds >= 60 && `${Math.floor(seconds / 60)} min`, seconds % 60 > 0 && `${seconds % 60} s`]
+    .filter(Boolean)
+    .join(' ');
+
 export default function VideoSettingsSection({
   settings,
   updateSettings,
 }: VideoSettingsSectionProps) {
   const appState = useAppState();
 
+  const isConstantQuality = settings.rateControl === 'CRF' || settings.rateControl === 'CQP';
   const bitrateKbps = settings.rateControl === 'CBR' ? settings.bitrate : settings.maxBitrate;
-  const bufferEstimateMb = getBufferMaxSizeMb(settings);
-  const bufferSizeTooltip = `Calculated as bitrate x buffer length / 8, plus 15% overhead and 32 MB safety. Current cap: ${settings.replayBufferMaxSize} MB.`;
   const availableRecordingCodecs = appState.codecs.filter((codec) =>
     settings.encoder === 'gpu' ? codec.isHardwareEncoder : !codec.isHardwareEncoder,
   );
@@ -50,7 +73,39 @@ export default function VideoSettingsSection({
     value: codec.internalEncoderId,
     label: codec.friendlyName,
   }));
-  const selectedCodecValue = settings.codec?.internalEncoderId || codecOptions[0]?.value || '';
+  if (
+    settings.codec &&
+    !codecOptions.some((option) => option.value === settings.codec?.internalEncoderId)
+  ) {
+    codecOptions.unshift({
+      value: settings.codec.internalEncoderId,
+      label: settings.codec.friendlyName,
+    });
+  }
+
+  const savedResolution = resolutions.find((item) => item.value === settings.resolution);
+  const savedDisplay = settings.selectedDisplay;
+  const displayMissing =
+    savedDisplay != null &&
+    !appState.displays.some((display) => display.deviceId === savedDisplay.deviceId);
+
+  const bufferLength = useDraftNumber(
+    settings.replayBufferDuration,
+    (replayBufferDuration) =>
+      updateSettings({
+        replayBufferDuration,
+        replayBufferMaxSize: getBufferMaxSizeMb(settings, { replayBufferDuration }),
+      }),
+    {
+      min: MIN_BUFFER_SECONDS,
+      // A longer length from an edited settings file stays valid.
+      max: Math.max(MAX_BUFFER_SECONDS, settings.replayBufferDuration),
+    },
+  );
+  const bufferMb =
+    bufferLength.current === settings.replayBufferDuration
+      ? settings.replayBufferMaxSize
+      : getBufferMaxSizeMb(settings, { replayBufferDuration: bufferLength.current });
 
   // The backend owns the preset table (PresetsService) and broadcasts the resulting
   // settings, so just ask it to apply one. Mirroring the table here meant maintaining
@@ -61,254 +116,243 @@ export default function VideoSettingsSection({
   };
 
   return (
-    <section className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
-      <h2 className="text-xl font-semibold">Recording quality</h2>
-      <p className="mt-1 text-sm text-screen-muted">
-        Applies to replay buffers and full recordings. Clip exports have separate settings.
-      </p>
+    <>
+      {appState.recording && (
+        <SettingWarning>
+          Recording is on. Quality, buffer and audio changes apply the next time recording starts.
+        </SettingWarning>
+      )}
+      <section>
+        <h3>Recording quality</h3>
+        <p className="setting-help">
+          Used for the replay buffer. Changing a value below switches to Custom.
+        </p>
+        <RadioGroup
+          label="Recording quality"
+          className="settings-presets"
+          options={presets}
+          value={settings.videoQualityPreset}
+          onChange={applyPreset}
+        />
 
-      <div className="settings-presets mt-4 grid gap-3 text-left">
-        {presets.map((preset) => {
-          const active = settings.videoQualityPreset === preset.id;
-          return (
-            <button
-              key={preset.id}
-              type="button"
-              aria-pressed={active}
-              className={`relative min-h-16 rounded-lg border p-3 pr-6 text-left transition-colors ${
-                active
-                  ? 'border-primary bg-primary/10 text-slate-100 shadow-[0_0_0_1px_rgba(99,247,255,0.14)]'
-                  : 'border-screen-line bg-screen-main text-screen-muted hover:border-primary/60 hover:bg-screen-raised'
-              }`}
-              onClick={() => applyPreset(preset.id)}
-            >
-              <span className="absolute left-3 top-4 h-4 w-4 rounded-[5px] bg-screen-deep ring-1 ring-screen-line">
-                {active && <span className="m-1 block h-2 w-2 rounded-[2px] bg-primary" />}
-              </span>
-              <span className="ml-7 block text-sm font-medium">{preset.label}</span>
-              <span className="ml-7 mt-1 block text-sm text-screen-muted">
-                {preset.description}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+        <div className="setting-rows">
+          <SettingRow label="Encoder">
+            <DropdownSelect
+              ariaLabel="Encoder"
+              items={[
+                ...(settings.encoder === 'gpu' ||
+                appState.codecs.some((codec) => codec.isHardwareEncoder)
+                  ? [{ value: 'gpu', label: 'GPU (hardware)' }]
+                  : []),
+                { value: 'cpu', label: 'CPU (software)' },
+              ]}
+              value={settings.encoder}
+              onChange={(val) => {
+                const encoder = val as SettingsType['encoder'];
+                const nextCodec = appState.codecs.find((codec) =>
+                  encoder === 'gpu' ? codec.isHardwareEncoder : !codec.isHardwareEncoder,
+                );
+                updateSettings({
+                  encoder,
+                  codec: nextCodec ?? null,
+                  videoQualityPreset: 'custom',
+                });
+              }}
+            />
+          </SettingRow>
 
-      <div className="mt-4 space-y-3 text-left">
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Encoder</label>
-          <DropdownSelect
-            ariaLabel="Encoder"
-            items={[
-              ...(appState.codecs.some((codec) => codec.isHardwareEncoder)
-                ? [{ value: 'gpu', label: 'GPU (hardware)' }]
-                : []),
-              { value: 'cpu', label: 'CPU (software)' },
-            ]}
-            value={settings.encoder}
-            onChange={(val) => {
-              const encoder = val as SettingsType['encoder'];
-              const nextCodec = appState.codecs.find((codec) =>
-                encoder === 'gpu' ? codec.isHardwareEncoder : !codec.isHardwareEncoder,
-              );
-              updateSettings({
-                encoder,
-                codec: nextCodec ?? null,
-                videoQualityPreset: 'custom',
-              });
-            }}
-          />
-        </div>
-
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Video codec</label>
-          <DropdownSelect
-            ariaLabel="Codec"
-            items={
-              codecOptions.length > 0 ? codecOptions : [{ value: '', label: 'No codec available' }]
+          <SettingRow
+            label="Video codec"
+            help={
+              appState.hasLoadedObs ? undefined : 'Available once the recording engine has loaded.'
             }
-            value={selectedCodecValue}
-            onChange={(val) => {
-              const codec = appState.codecs.find((item: Codec) => item.internalEncoderId === val);
-              if (!codec) return;
-              updateSettings({
-                codec,
-                encoder: codec.isHardwareEncoder ? 'gpu' : 'cpu',
-                videoQualityPreset: 'custom',
-              });
-            }}
-            disabled={!appState.hasLoadedObs || codecOptions.length === 0}
-          />
-        </div>
+          >
+            <DropdownSelect
+              ariaLabel="Video codec"
+              items={codecOptions}
+              value={settings.codec?.internalEncoderId}
+              placeholder={codecOptions.length > 0 ? 'Not chosen yet' : 'No codec available'}
+              onChange={(val) => {
+                const codec = appState.codecs.find((item: Codec) => item.internalEncoderId === val);
+                if (!codec) return;
+                updateSettings({
+                  codec,
+                  encoder: codec.isHardwareEncoder ? 'gpu' : 'cpu',
+                  videoQualityPreset: 'custom',
+                });
+              }}
+              disabled={!appState.hasLoadedObs || codecOptions.length === 0}
+            />
+          </SettingRow>
 
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Resolution</label>
-          <DropdownSelect
-            ariaLabel="Resolution"
-            items={[
-              { value: '720p', label: '720p (HD)' },
-              { value: '1080p', label: '1080p (Full HD)' },
-              ...(appState.maxDisplayHeight >= 1440
-                ? [{ value: '1440p', label: '1440p (QHD)' }]
-                : []),
-              ...(appState.maxDisplayHeight >= 2160 ? [{ value: '4K', label: '4K (UHD)' }] : []),
-            ]}
-            value={settings.resolution}
-            onChange={(val) =>
-              updateSettings({
-                resolution: val as SettingsType['resolution'],
-                videoQualityPreset: 'custom',
-              })
+          <SettingRow
+            label="Resolution"
+            help={
+              savedResolution && savedResolution.height > appState.maxDisplayHeight
+                ? 'Larger than your display. Recordings keep the display size.'
+                : undefined
             }
-          />
-        </div>
+          >
+            <DropdownSelect
+              ariaLabel="Resolution"
+              items={resolutions.filter(
+                (item) =>
+                  item.height <= Math.max(1080, appState.maxDisplayHeight) ||
+                  item === savedResolution,
+              )}
+              value={settings.resolution}
+              onChange={(val) =>
+                updateSettings({
+                  resolution: val as SettingsType['resolution'],
+                  videoQualityPreset: 'custom',
+                })
+              }
+            />
+          </SettingRow>
 
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">
-            {settings.rateControl === 'CBR' ? 'Video bitrate (kbps)' : 'Maximum bitrate (kbps)'}
-          </label>
-          <DropdownSelect
-            ariaLabel="Bitrate in kilobits per second"
-            items={[
-              400, 500, 600, 800, 1000, 1500, 2500, 4000, 6000, 9000, 12000, 18000, 24000, 35000,
-              50000, 70000,
-            ].map((value) => ({
-              value: String(value),
-              label: String(value),
-            }))}
-            value={String(bitrateKbps)}
-            onChange={(val) => {
-              const kbps = Math.max(100, Math.round(Number(val)));
-              updateSettings({
-                bitrate: kbps,
-                minBitrate: Math.max(100, Math.round(kbps * 0.7)),
-                maxBitrate: kbps,
-                replayBufferMaxSize: getBufferMaxSizeMb(settings, {
+          <SettingRow
+            label={settings.rateControl === 'VBR' ? 'Maximum video bitrate' : 'Video bitrate'}
+            help={
+              isConstantQuality ? (
+                <>
+                  Not used: the encoder records at constant quality (
+                  {settings.rateControl === 'CRF'
+                    ? `CRF ${settings.crfValue}`
+                    : `CQ ${settings.cqLevel}`}
+                  ), so file size varies.{' '}
+                  <button
+                    type="button"
+                    className="link link-primary"
+                    onClick={() =>
+                      updateSettings({ rateControl: 'CBR', videoQualityPreset: 'custom' })
+                    }
+                  >
+                    Use a set bitrate
+                  </button>
+                </>
+              ) : (
+                'Higher values look better and make larger files.'
+              )
+            }
+          >
+            <DropdownSelect
+              ariaLabel="Video bitrate"
+              items={withSaved(bitrates, bitrateKbps).map((value) => ({
+                value: String(value),
+                label: `${value} kbps`,
+              }))}
+              value={String(bitrateKbps)}
+              disabled={isConstantQuality}
+              onChange={(val) => {
+                const kbps = Number(val);
+                updateSettings({
                   bitrate: kbps,
+                  minBitrate: Math.max(100, Math.round(kbps * 0.7)),
                   maxBitrate: kbps,
-                }),
-                videoQualityPreset: 'custom',
-              });
-            }}
-          />
-        </div>
+                  replayBufferMaxSize: getBufferMaxSizeMb(settings, {
+                    bitrate: kbps,
+                    maxBitrate: kbps,
+                  }),
+                  videoQualityPreset: 'custom',
+                });
+              }}
+            />
+          </SettingRow>
 
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Frame rate (FPS)</label>
-          <div className="grid grid-cols-3 overflow-hidden rounded-lg border border-screen-line bg-screen-main sm:grid-cols-6">
-            {fpsOptions.map((fps) => (
-              <button
-                key={fps}
-                type="button"
-                aria-pressed={settings.frameRate === fps}
-                aria-label={`${fps} frames per second`}
-                className={`h-10 text-lg transition-colors ${
-                  settings.frameRate === fps
-                    ? 'bg-primary/10 text-primary'
-                    : 'text-screen-muted hover:bg-screen-raised'
-                }`}
-                onClick={() => updateSettings({ frameRate: fps, videoQualityPreset: 'custom' })}
-              >
-                {fps}
-              </button>
-            ))}
-          </div>
+          <SettingRow label="Frame rate (fps)">
+            <RadioGroup
+              label="Frame rate in frames per second"
+              className="setting-segments"
+              options={withSaved([10, 20, 30, 60, 90, 120], settings.frameRate).map((fps) => ({
+                value: fps,
+                label: fps,
+              }))}
+              value={settings.frameRate}
+              onChange={(frameRate) => updateSettings({ frameRate, videoQualityPreset: 'custom' })}
+            />
+          </SettingRow>
         </div>
+      </section>
 
-        <div className="grid grid-cols-1 items-center gap-2 pt-3 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Replay buffer (seconds)</label>
-          <div>
-            <div className="flex items-center gap-2">
+      <section>
+        <h3>Replay buffer</h3>
+        <div className="setting-rows">
+          <SettingRow
+            label="Buffer length"
+            help={`Saves up to the last ${formatLength(bufferLength.current)}. Uses at most ${formatMb(bufferMb)} of memory.`}
+          >
+            <div className="flex items-center gap-3">
               <input
+                {...bufferLength.number}
                 aria-label="Replay buffer length in seconds"
-                className="h-10 flex-1 rounded-lg border border-screen-line bg-screen-main px-3 text-slate-200"
-                min={5}
-                type="number"
-                value={settings.replayBufferDuration}
-                onChange={(e) => {
-                  const replayBufferDuration = Math.max(
-                    5,
-                    Math.round(Number(e.target.value) || 30),
-                  );
-                  updateSettings({
-                    replayBufferDuration,
-                    replayBufferMaxSize: getBufferMaxSizeMb(settings, { replayBufferDuration }),
-                  });
-                }}
+                className="input w-full"
               />
-              <span title={bufferSizeTooltip}>
-                <HelpCircle className="h-4 w-4 text-screen-muted" />
-              </span>
+              <span className="setting-unit">seconds</span>
             </div>
-            <p className="mt-1 text-xs text-screen-muted">
-              Estimated buffer memory cap: {bufferEstimateMb} MB
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Monitor</label>
-          <DropdownSelect
-            ariaLabel="Monitor"
-            items={[
-              { value: 'Automatic', label: 'Automatic' },
-              ...appState.displays.map((display) => ({
-                value: display.deviceId,
-                label: `${display.deviceName}${display.isPrimary ? ' (Primary)' : ''}`,
-              })),
-            ]}
-            value={settings.selectedDisplay?.deviceId || 'Automatic'}
-            onChange={(val) =>
-              updateSettings({
-                selectedDisplay:
-                  val === 'Automatic'
-                    ? undefined
-                    : appState.displays.find((display) => display.deviceId === val),
-              })
-            }
-          />
-        </div>
-
-        <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[140px_1fr] sm:gap-3">
-          <label className="text-sm text-screen-muted">Capture method</label>
-          <DropdownSelect
-            ariaLabel="Capture method"
-            items={[
-              { value: 'Auto', label: 'Automatic (recommended)' },
-              { value: 'DXGI', label: 'Desktop Duplication (DXGI)' },
-              { value: 'WGC', label: 'Windows Graphics Capture (WGC)' },
-            ]}
-            value={settings.displayCaptureMethod}
-            onChange={(val) =>
-              updateSettings({ displayCaptureMethod: val as DisplayCaptureMethod })
-            }
-          />
-        </div>
-      </div>
-      <div className="flex items-center mt-4">
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
+          </SettingRow>
+          <SettingToggle
             name="alwaysRecord"
+            label="Always record in the background"
             checked={settings.alwaysRecord}
-            onChange={(e) => updateSettings({ alwaysRecord: e.target.checked })}
-            className="checkbox checkbox-primary checkbox-sm"
+            onChange={(alwaysRecord) => updateSettings({ alwaysRecord })}
           />
-          <span className="cursor-pointer">Always record in the background</span>
-        </label>
-      </div>
-      <div className="flex items-center mt-4">
-        <label className="flex items-center gap-2">
-          <input
-            type="checkbox"
-            name="discardSessionsWithoutBookmarks"
-            checked={settings.discardSessionsWithoutBookmarks}
-            onChange={(e) => updateSettings({ discardSessionsWithoutBookmarks: e.target.checked })}
-            className="checkbox checkbox-primary checkbox-sm"
-          />
-          <span className="cursor-pointer">Discard full recordings without manual bookmarks</span>
-        </label>
-      </div>
-    </section>
+        </div>
+      </section>
+
+      <section>
+        <h3>Screen</h3>
+        <div className="setting-rows">
+          <SettingRow
+            label="Monitor"
+            warning={
+              displayMissing
+                ? `${savedDisplay.deviceName} is not connected. The first available monitor is recorded instead.`
+                : undefined
+            }
+          >
+            <DropdownSelect
+              ariaLabel="Monitor"
+              items={[
+                { value: 'Automatic', label: 'Automatic' },
+                ...appState.displays.map((display) => ({
+                  value: display.deviceId,
+                  label: `${display.deviceName}${display.isPrimary ? ' (Primary)' : ''}`,
+                })),
+                ...(displayMissing
+                  ? [
+                      {
+                        value: savedDisplay.deviceId,
+                        label: `${savedDisplay.deviceName} (not connected)`,
+                      },
+                    ]
+                  : []),
+              ]}
+              value={savedDisplay?.deviceId ?? 'Automatic'}
+              onChange={(val) =>
+                updateSettings({
+                  selectedDisplay:
+                    appState.displays.find((display) => display.deviceId === val) ?? null,
+                })
+              }
+            />
+          </SettingRow>
+
+          <SettingRow label="Capture method" help="Try another one if recordings are black.">
+            <DropdownSelect
+              ariaLabel="Capture method"
+              items={[
+                { value: 'Auto', label: 'Automatic (recommended)' },
+                { value: 'DXGI', label: 'Desktop Duplication (DXGI)' },
+                { value: 'WGC', label: 'Windows Graphics Capture (WGC)' },
+              ]}
+              value={settings.displayCaptureMethod}
+              onChange={(val) =>
+                updateSettings({ displayCaptureMethod: val as DisplayCaptureMethod })
+              }
+            />
+          </SettingRow>
+        </div>
+      </section>
+    </>
   );
 }

@@ -116,8 +116,9 @@ async function mount({ delayedSupport = false } = {}) {
       if (delayedSupport && supportCalls === 2) await support.promise;
       return { supported: true };
     }
-    constructor({ output }) {
+    constructor({ output, error }) {
       this.output = output;
+      this.error = error;
       decoders.push(this);
     }
     configure() {}
@@ -126,6 +127,7 @@ async function mount({ delayedSupport = false } = {}) {
       this.closed = true;
     }
     decode(chunk) {
+      if (this.closed) throw new Error("decode on a closed decoder");
       this.output({
         timestamp: chunk.timestamp,
         numberOfFrames: 1024,
@@ -298,6 +300,55 @@ assert.equal(
 );
 assert.ok(player.decoders.every((decoder) => decoder.closed));
 
+// The audio clock is compared with the picture on every timeupdate.
+const drifting = await mount();
+drifting.video.paused = false;
+drifting.emit("playing");
+await drifting.settle();
+const beforeDrift = [...drifting.sources];
+drifting.contexts[0].currentTime = 1;
+drifting.video.currentTime = 0.97;
+drifting.emit("timeupdate");
+await drifting.settle();
+assert.ok(
+  beforeDrift.every((source) => !source.stopped),
+  "a small offset must not interrupt the audio",
+);
+drifting.video.currentTime = 0.5;
+drifting.emit("timeupdate");
+await drifting.settle();
+assert.ok(
+  beforeDrift.every((source) => source.stopped),
+  "audio that ran ahead of the picture is resynced",
+);
+
+// Windows can suspend the context mid-playback (output device change); no "playing" event follows.
+drifting.contexts[0].state = "suspended";
+drifting.video.currentTime = 2;
+drifting.emit("timeupdate");
+drifting.resume.resolve();
+await drifting.settle();
+assert.equal(
+  drifting.contexts[0].state,
+  "running",
+  "a context suspended during playback is resumed",
+);
+
+// A decoder error closes the decoder; the track must keep playing on a new one.
+const damaged = await mount();
+const [broken] = damaged.decoders;
+broken.closed = true;
+broken.error(new Error("expected by check-playback: damaged packet"));
+damaged.video.paused = false;
+damaged.emit("playing");
+await damaged.settle();
+assert.equal(damaged.decoders.length, 3, "a failed decoder is replaced");
+assert.equal(
+  damaged.sources.length,
+  6,
+  "both tracks still play after a decoder error",
+);
+
 const loading = await mount({ delayedSupport: true });
 loading.unmount();
 loading.support.resolve();
@@ -308,5 +359,5 @@ assert.equal(
   "a support probe completed after unmount must not create decoders",
 );
 console.log(
-  "Playback regressions passed (pause, buffering, seek, end, late fetch, late resume, and late initialization).",
+  "Playback regressions passed (pause, buffering, seek, end, late fetch, late resume, late initialization, drift, suspended output, and decoder errors).",
 );

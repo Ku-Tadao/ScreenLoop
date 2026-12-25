@@ -1,6 +1,5 @@
 import { createContext, lazy, Suspense, useEffect, useState } from 'react';
 import { MotionConfig } from 'framer-motion';
-import Settings from './Pages/settings';
 import Menu from './menu';
 import Sessions from './Pages/sessions';
 import Clips from './Pages/clips';
@@ -9,7 +8,6 @@ import { SettingsProvider } from './Context/SettingsContext';
 import { AppStateProvider } from './Context/AppStateContext';
 import { useSelectedVideo } from './Context/SelectedVideoContext';
 import { useSelectedMenu } from './Context/SelectedMenuContext';
-import { themeChange } from 'theme-change';
 import { useSettings } from './Context/SettingsContext';
 import { useAppState } from './Context/AppStateContext';
 import { DEFAULT_MENU_ITEMS, MenuItemId, menuItemHasContent } from './Models/types';
@@ -23,13 +21,13 @@ import { CompressionProvider } from './Context/CompressionContext';
 import { UpdateProvider } from './Context/UpdateContext';
 import { ObsDownloadProvider } from './Context/ObsDownloadContext';
 import { ReleaseNote } from './Models/WebSocketMessages';
-import { ScrollProvider } from './Context/ScrollContext';
 import { ModalProvider } from './Context/ModalContext';
 import { GeneralMessagesProvider } from './Context/GeneralMessagesContext';
 import MigrationOverlay from './Components/MigrationOverlay';
 import AppErrorBoundary from './Components/AppErrorBoundary';
 
 const Video = lazy(() => import('./Pages/video'));
+const Settings = lazy(() => import('./Pages/settings'));
 
 // Create a context for release notes that can be accessed globally
 export const ReleaseNotesContext = createContext<{
@@ -41,10 +39,6 @@ export const ReleaseNotesContext = createContext<{
 });
 
 function App() {
-  useEffect(() => {
-    themeChange(false);
-  }, []);
-
   const { selectedVideo, setSelectedVideo } = useSelectedVideo();
   const { selectedMenu, setSelectedMenu } = useSelectedMenu();
   const settings = useSettings();
@@ -85,17 +79,7 @@ function App() {
 
   const renderContent = () => {
     if (selectedVideo) {
-      return (
-        <Suspense
-          fallback={
-            <div className="flex h-full items-center justify-center" role="status">
-              Loading editor…
-            </div>
-          }
-        >
-          <Video key={selectedVideo.filePath} video={selectedVideo} />
-        </Suspense>
-      );
+      return <Video key={selectedVideo.filePath} video={selectedVideo} />;
     }
 
     switch (selectedMenu) {
@@ -113,11 +97,21 @@ function App() {
   };
 
   return (
-    <div className="app-shell flex h-dvh w-full overflow-hidden">
+    <div className="flex h-dvh w-full overflow-hidden">
       <div className="h-full shrink-0">
         <Menu selectedMenu={selectedMenu} onSelectMenu={handleMenuSelection} />
       </div>
-      <div className="min-w-0 flex-1 max-h-full overflow-auto">{renderContent()}</div>
+      <div className="min-w-0 flex-1 max-h-full overflow-auto">
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center" role="status">
+              Loading…
+            </div>
+          }
+        >
+          {renderContent()}
+        </Suspense>
+      </div>
     </div>
   );
 }
@@ -130,33 +124,31 @@ export default function AppWrapper() {
       <MotionConfig reducedMotion="user">
         <AppErrorBoundary>
           <MigrationOverlay />
-          <ScrollProvider>
-            <SettingsProvider>
-              <AppStateProvider>
-                <ReleaseNotesContext.Provider value={{ releaseNotes, setReleaseNotes }}>
-                  <ModalProvider>
-                    <GeneralMessagesProvider>
-                      <SegmentsProvider>
-                        <DndProvider backend={HTML5Backend}>
-                          <ImportProvider>
-                            <ClippingProvider>
-                              <CompressionProvider>
-                                <UpdateProvider>
-                                  <ObsDownloadProvider>
-                                    <App />
-                                  </ObsDownloadProvider>
-                                </UpdateProvider>
-                              </CompressionProvider>
-                            </ClippingProvider>
-                          </ImportProvider>
-                        </DndProvider>
-                      </SegmentsProvider>
-                    </GeneralMessagesProvider>
-                  </ModalProvider>
-                </ReleaseNotesContext.Provider>
-              </AppStateProvider>
-            </SettingsProvider>
-          </ScrollProvider>
+          <SettingsProvider>
+            <AppStateProvider>
+              <ReleaseNotesContext.Provider value={{ releaseNotes, setReleaseNotes }}>
+                <ModalProvider>
+                  <GeneralMessagesProvider>
+                    <SegmentsProvider>
+                      <DndProvider backend={HTML5Backend}>
+                        <ImportProvider>
+                          <ClippingProvider>
+                            <CompressionProvider>
+                              <UpdateProvider>
+                                <ObsDownloadProvider>
+                                  <App />
+                                </ObsDownloadProvider>
+                              </UpdateProvider>
+                            </CompressionProvider>
+                          </ClippingProvider>
+                        </ImportProvider>
+                      </DndProvider>
+                    </SegmentsProvider>
+                  </GeneralMessagesProvider>
+                </ModalProvider>
+              </ReleaseNotesContext.Provider>
+            </AppStateProvider>
+          </SettingsProvider>
         </AppErrorBoundary>
       </MotionConfig>
     </WebSocketProvider>

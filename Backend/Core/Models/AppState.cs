@@ -41,6 +41,7 @@ namespace ScreenLoop.Backend.Core.Models
         private System.Threading.Timer? _displayDebounceTimer;
         private System.Threading.Timer? _systemAudioMeterTimer;
         private DateTime _lastSystemAudioLevelSentUtc = DateTime.MinValue;
+        private double _lastSystemAudioLevelSent = 0;
         private const int DebounceDelayMs = 3000;
         private const int SystemAudioMeterIntervalMs = 100;
         private const int SystemAudioMeterSendIntervalMs = 150;
@@ -316,18 +317,22 @@ namespace ScreenLoop.Backend.Core.Models
             set
             {
                 var clamped = Math.Clamp(value, 0, 1);
-                if (Math.Abs(_systemAudioLevel - clamped) <= 0.01)
-                    return;
 
                 // Always keep the field current so a full state sync reports the live level;
                 // only the outgoing message is throttled.
                 _systemAudioLevel = clamped;
+
+                // Compared to what the UI shows, not to the previous sample: a level that settles
+                // inside the throttle window would otherwise never be sent and the meter would stick.
+                if (Math.Abs(_lastSystemAudioLevelSent - clamped) <= 0.01)
+                    return;
 
                 var now = DateTime.UtcNow;
                 if (now - _lastSystemAudioLevelSentUtc < TimeSpan.FromMilliseconds(SystemAudioMeterSendIntervalMs))
                     return;
 
                 _lastSystemAudioLevelSentUtc = now;
+                _lastSystemAudioLevelSent = clamped;
 
                 // The meter updates several times a second. A full state broadcast would
                 // serialize the entire content library each time, so send just the level.

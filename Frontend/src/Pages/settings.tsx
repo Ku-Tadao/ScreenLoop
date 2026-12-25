@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useSettings, useSettingsUpdater } from '../Context/SettingsContext';
 import { useUpdate } from '../Context/UpdateContext';
 import VideoSettingsSection from '../Components/Settings/VideoSettingsSection';
@@ -23,8 +23,8 @@ const NAV_ITEMS: { id: SectionId; label: string }[] = [
 
 function SectionHeader({ id, children }: { id: string; children: React.ReactNode }) {
   return (
-    <div id={id} className="settings-section-title scroll-mt-48 mb-0">
-      <h2 className="text-lg font-semibold mb-3 mt-8">{children}</h2>
+    <div id={id} className="settings-section-title">
+      <h2 tabIndex={-1}>{children}</h2>
     </div>
   );
 }
@@ -35,69 +35,81 @@ export default function Settings() {
   const updateSettings = useSettingsUpdater();
   const [activeSection, setActiveSection] = useState<SectionId>('recording');
 
+  const navRef = useRef<HTMLElement>(null);
+  // The section picked in the nav stays marked while the page scrolls to it. A short section
+  // near the end may never reach the top, so the scroll position alone cannot tell.
+  const pickedRef = useRef(false);
+
   const scrollToSection = (id: SectionId) => {
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth' });
+    const title = document.getElementById(id);
+    title?.scrollIntoView({
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    });
+    // The next Tab continues from the section instead of the nav.
+    title?.querySelector('h2')?.focus({ preventScroll: true });
+    pickedRef.current = true;
+    setActiveSection(id);
   };
 
   // Scroll spy to track which section is currently visible
   useEffect(() => {
     const handleScroll = () => {
-      const viewportCenter = window.innerHeight / 2.3; // Check upper-third of viewport
-
-      // Find the last section whose top has passed the check point
-      for (let i = NAV_ITEMS.length - 1; i >= 0; i--) {
-        const element = document.getElementById(NAV_ITEMS[i].id);
-        if (element) {
-          const rect = element.getBoundingClientRect();
-          if (rect.top <= viewportCenter) {
-            setActiveSection(NAV_ITEMS[i].id);
-            return;
-          }
-        }
-      }
-
-      // Default to first section if none found
-      setActiveSection(NAV_ITEMS[0].id);
+      if (pickedRef.current) return;
+      const checkPoint = window.innerHeight / 2.3; // Check upper-third of viewport
+      const passed = NAV_ITEMS.filter(({ id }) => {
+        const title = document.getElementById(id);
+        return title && title.getBoundingClientRect().top <= checkPoint;
+      });
+      setActiveSection((passed[passed.length - 1] ?? NAV_ITEMS[0]).id);
     };
+    const release = () => {
+      pickedRef.current = false;
+    };
+    const releaseEvents = ['wheel', 'pointerdown', 'keydown'] as const;
 
     window.addEventListener('scroll', handleScroll, true);
+    releaseEvents.forEach((name) => window.addEventListener(name, release, true));
     handleScroll(); // Initial check
 
-    return () => window.removeEventListener('scroll', handleScroll, true);
+    return () => {
+      window.removeEventListener('scroll', handleScroll, true);
+      releaseEvents.forEach((name) => window.removeEventListener(name, release, true));
+    };
   }, []);
 
+  // Keep the marked tab in view when the nav itself scrolls in a narrow window.
+  useEffect(() => {
+    const nav = navRef.current;
+    const tab = nav?.querySelector<HTMLElement>('[aria-current]');
+    if (nav && tab) nav.scrollLeft = tab.offsetLeft - (nav.clientWidth - tab.offsetWidth) / 2;
+  }, [activeSection]);
+
   return (
-    <div className="settings-page min-h-full bg-base-200">
+    <div className="settings-page min-h-full">
+      <header className="settings-heading">
+        <h1>Settings</h1>
+        <p className="setting-help">
+          Changes are saved automatically. Clip export has its own quality settings, separate from
+          recording.
+        </p>
+      </header>
+
       {/* Sticky Jump Nav */}
-      <div className="settings-heading sticky top-0 z-30 border-b border-screen-line/60 bg-base-200">
-        <div>
-          <p className="eyebrow">Make it yours</p>
-          <h1 className="mt-1 text-3xl font-semibold tracking-tight">Settings</h1>
-          <nav className="mt-5 flex gap-1 overflow-x-auto" aria-label="Settings sections">
-            {NAV_ITEMS.map((item) => (
-              <button
-                key={item.id}
-                onClick={() => scrollToSection(item.id)}
-                aria-current={activeSection === item.id ? 'location' : undefined}
-                className={`shrink-0 border-b-2 px-3 py-3 text-sm transition-colors cursor-pointer ${
-                  activeSection === item.id
-                    ? 'text-primary border-primary'
-                    : 'text-screen-muted border-transparent hover:text-base-content'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-        </div>
-      </div>
+      <nav ref={navRef} className="settings-nav" aria-label="Settings sections">
+        {NAV_ITEMS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => scrollToSection(item.id)}
+            aria-current={activeSection === item.id ? 'location' : undefined}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
 
       {/* Content */}
-      <div className="settings-content space-y-4">
-        <p className="text-sm text-base-content/70">
-          Changes are saved automatically. Recording settings and clip export settings are
-          independent.
-        </p>
+      <div className="settings-content">
         {/* RECORDING */}
         <SectionHeader id="recording">Recording</SectionHeader>
         <VideoSettingsSection settings={settings} updateSettings={updateSettings} />

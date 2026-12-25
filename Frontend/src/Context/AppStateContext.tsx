@@ -1,10 +1,17 @@
 import { createContext, useContext, useState, ReactNode, useEffect, useRef } from 'react';
-import { State, initialState } from '../Models/types';
+import { State, initialState, reuseUnchangedContent } from '../Models/types';
 
 const AppStateContext = createContext<State>(initialState);
+// Changes several times a second while recording, so it has its own context: only the
+// meter that shows it re-renders.
+const SystemAudioLevelContext = createContext(0);
 
 export function useAppState(): State {
   return useContext(AppStateContext);
+}
+
+export function useSystemAudioLevel(): number {
+  return useContext(SystemAudioLevelContext);
 }
 
 interface AppStateProviderProps {
@@ -31,11 +38,10 @@ export function AppStateProvider({ children }: AppStateProviderProps) {
   };
 
   const [appState, setAppState] = useState<State>(() => loadCachedState());
+  const [systemAudioLevel, setSystemAudioLevel] = useState(0);
 
-  // The backend pushes state several times a second while recording (audio meter), and the
-  // payload includes the whole content library. Serializing that on every message is the
-  // most expensive thing this context does, so coalesce writes and skip live-only fields
-  // that loadCachedState throws away anyway.
+  // State pushes come in bursts and can include the whole library. Coalesce the writes and
+  // skip the live-only fields that loadCachedState throws away anyway.
   const pendingStateRef = useRef<State | null>(null);
   const saveTimerRef = useRef<number | null>(null);
 
@@ -53,7 +59,6 @@ export function AppStateProvider({ children }: AppStateProviderProps) {
         const persisted: Partial<State> = { ...snapshot };
         delete persisted.recording;
         delete persisted.preRecording;
-        delete persisted.systemAudioLevel;
         localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
       } catch {
         // ignore caching errors
@@ -62,23 +67,25 @@ export function AppStateProvider({ children }: AppStateProviderProps) {
   };
 
   useEffect(() => {
+    const updateAudioLevel = (value: unknown) => {
+      const level = Number(value);
+      if (Number.isFinite(level)) setSystemAudioLevel(level);
+    };
+
     const handleWebSocketMessage = (event: CustomEvent<any>) => {
       const data = event.detail;
 
       if (data.method === 'State') {
+        const { systemAudioLevel: level, ...changes } = data.content;
+        if (level !== undefined) updateAudioLevel(level);
         setAppState((prev) => {
-          const next: State = { ...prev, ...data.content };
+          const next: State = { ...prev, ...changes };
+          if (changes.content) next.content = reuseUnchangedContent(prev.content, changes.content);
           scheduleCacheSave(next);
           return next;
         });
       } else if (data.method === 'SystemAudioLevel') {
-        // High-frequency meter update: merge the single field and never cache it.
-        const level = Number(data.content?.level);
-        if (Number.isFinite(level)) {
-          setAppState((prev) =>
-            prev.systemAudioLevel === level ? prev : { ...prev, systemAudioLevel: level },
-          );
-        }
+        updateAudioLevel(data.content?.level);
       }
     };
 
@@ -92,5 +99,11 @@ export function AppStateProvider({ children }: AppStateProviderProps) {
     };
   }, []);
 
-  return <AppStateContext.Provider value={appState}>{children}</AppStateContext.Provider>;
+  return (
+    <AppStateContext.Provider value={appState}>
+      <SystemAudioLevelContext.Provider value={systemAudioLevel}>
+        {children}
+      </SystemAudioLevelContext.Provider>
+    </AppStateContext.Provider>
+  );
 }

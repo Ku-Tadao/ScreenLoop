@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import { SegmentCardProps } from '../Models/types';
 import { useDrag, useDrop } from 'react-dnd';
-import { Headphones } from 'lucide-react';
+import { Headphones, X } from 'lucide-react';
 
 const DRAG_TYPE = 'SEGMENT_CARD';
 
@@ -32,15 +32,18 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
       moveCardRef.current = moveCard;
     });
 
+    const isAudioMenuOpen = Boolean(audioMenuPos?.visible);
     const [{ isDragging }, dragRef] = useDrag(
       () => ({
         type: DRAG_TYPE,
         item: { index },
+        // The audio menu sits inside the card, so its sliders would drag the card along
+        canDrag: !isAudioMenuOpen,
         collect: (monitor) => ({
           isDragging: monitor.isDragging(),
         }),
       }),
-      [index],
+      [index, isAudioMenuOpen],
     );
 
     const [, dropRef] = useDrop(
@@ -91,7 +94,7 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
     return (
       <div
         ref={dragDropRef}
-        className={`mb-2 cursor-move w-full relative rounded-xl transition-all duration-200 !outline !outline-1 ${isHovered ? '!outline-primary' : '!outline-base-400'}`}
+        className={`mb-2 cursor-move w-full aspect-video relative rounded-xl bg-base-100 text-screen-muted transition-[outline-color,opacity] duration-150 outline ${isHovered ? 'outline-primary' : 'outline-base-400'}`}
         style={{ opacity: isDragging ? 0.3 : 1 }}
         onMouseEnter={() => setHoveredSegmentId(segment.id)}
         onMouseLeave={() => {
@@ -103,25 +106,29 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
           removeSegment(segment.id);
         }}
       >
-        {isLoading ? (
-          <div className="flex items-center justify-center bg-base-100 bg-opacity-75 rounded-xl w-full aspect-video">
-            <span className="loading loading-spinner loading-md text-accent" />
-            <div className="absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded">
-              {formatTime(startTime)} - {formatTime(endTime)}
-            </div>
-          </div>
-        ) : thumbnailDataUrl ? (
-          <figure className="relative rounded-xl overflow-hidden">
-            <img src={thumbnailDataUrl} alt="Segment" className="w-full" />
-            <div className="absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded">
-              {formatTime(startTime)} - {formatTime(endTime)}
-            </div>
-          </figure>
+        {thumbnailDataUrl ? (
+          <img
+            src={thumbnailDataUrl}
+            alt=""
+            draggable={false}
+            className={`w-full h-full object-cover rounded-xl transition-opacity duration-150 ${isLoading ? 'opacity-50' : ''}`}
+          />
         ) : (
-          <div className="h-32 bg-gray-700 flex items-center justify-center text-white">
-            <span>No thumbnail</span>
+          <div className="flex items-center justify-center w-full h-full text-xs">
+            {isLoading ? <span className="loading loading-spinner loading-md" /> : 'No preview'}
           </div>
         )}
+        <div className="absolute bottom-2 right-2 bg-black/75 text-white text-xs tabular-nums px-2 py-1 rounded">
+          {formatTime(startTime)} - {formatTime(endTime)}
+        </div>
+        <button
+          onClick={() => removeSegment(segment.id)}
+          title="Remove segment"
+          aria-label={`Remove segment ${formatTime(startTime)} - ${formatTime(endTime)}`}
+          className={`absolute top-1.5 left-1.5 flex items-center justify-center w-6 h-6 rounded transition-opacity cursor-pointer bg-black/75 text-white/80 hover:text-white hover:bg-black/90 focus-visible:opacity-100 ${isHovered ? 'opacity-100' : 'opacity-0'}`}
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
 
         {hasAudioTracks && (
           <div className="absolute top-1.5 right-1.5">
@@ -149,7 +156,10 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
                   );
                 }
               }}
-              className={`flex items-center justify-center w-6 h-6 rounded transition-all cursor-pointer bg-black/75 text-white/80 hover:text-white hover:bg-black/90 ${isHovered || audioMenuPos?.visible ? 'opacity-100' : 'opacity-0'}`}
+              title="Segment audio"
+              aria-label={`Audio of segment ${formatTime(startTime)} - ${formatTime(endTime)}`}
+              aria-expanded={isAudioMenuOpen}
+              className={`flex items-center justify-center w-6 h-6 rounded transition-all cursor-pointer bg-black/75 text-white/80 hover:text-white hover:bg-black/90 focus-visible:opacity-100 ${isHovered || audioMenuPos?.visible ? 'opacity-100' : 'opacity-0'}`}
             >
               <Headphones className="w-3.5 h-3.5" />
             </button>
@@ -187,6 +197,7 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
                           min="0"
                           max="1"
                           step="0.02"
+                          aria-label={`${name} volume`}
                           value={vol}
                           onChange={(e) => {
                             if (!onAudioTrackVolumesChange) return;
@@ -218,5 +229,4 @@ const SegmentCard: React.FC<SegmentCardProps> = React.memo(
   },
 );
 
-export { DRAG_TYPE };
 export default SegmentCard;

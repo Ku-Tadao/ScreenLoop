@@ -123,7 +123,8 @@ namespace ScreenLoop.Backend.Services
                     return true;
                 }
 
-                long newFolderSizeBytes = StorageService.CalculateFolderSize(newContentFolder);
+                // Off the UI thread: a large folder or a network drive takes a while to walk.
+                long newFolderSizeBytes = await Task.Run(() => StorageService.CalculateFolderSize(newContentFolder));
                 double newFolderSizeGb = (double)newFolderSizeBytes / StorageService.BYTES_PER_GB;
                 int storageLimitGb = Settings.Instance.StorageLimit;
 

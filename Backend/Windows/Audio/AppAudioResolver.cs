@@ -95,6 +95,19 @@ namespace ScreenLoop.Backend.Windows.Audio
             return (capture, settled);
         }
 
+        /// <summary>
+        /// Whether an app's source should exist right now. OBS retries a lost target every 3 seconds
+        /// forever, so a source without one is removed until the app is back.
+        /// </summary>
+        /// <param name="running">The source exists.</param>
+        /// <param name="pidAlive">For a source captured by pid: whether that process runs. Null when captured by window.</param>
+        /// <param name="hooked">OBS is capturing a window's process. Stays true while the app is hidden in the tray.</param>
+        /// <param name="hasWindow">The app has a window OBS can find.</param>
+        public static bool ShouldCapture(bool running, bool? pidAlive, bool hooked, bool hasWindow) =>
+            pidAlive is bool alive
+                ? running && alive // never resumes by pid alone: Windows reuses pids. Resolve finds the new process.
+                : hooked || hasWindow;
+
         // The processes whose source would record this process's sound: itself and its parent.
         private static IEnumerable<int> Recorded(int pid, IReadOnlyDictionary<int, (int Parent, string Exe)> procs) =>
             Chain(pid, procs).Take(2);

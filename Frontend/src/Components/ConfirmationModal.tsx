@@ -26,7 +26,9 @@ export default function ConfirmationModal({
           <span className="mr-3 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-warning/10 ring-1 ring-warning/20">
             <TriangleAlert className="text-warning" size={20} />
           </span>
-          <h2 className="mb-0 pr-8 text-base-content">{title}</h2>
+          <h2 id="modal-title" className="mb-0 min-w-0 break-words pr-8 text-base-content">
+            {title}
+          </h2>
         </div>
         <Button
           variant="ghost"
@@ -41,12 +43,12 @@ export default function ConfirmationModal({
       </div>
 
       <div className="modal-body py-2 mt-4">
-        <div className="text-screen-muted whitespace-pre-line">{description}</div>
+        <div className="whitespace-pre-line break-words text-screen-muted">{description}</div>
       </div>
 
       {/* Footer with buttons */}
       <div className="modal-action mt-6 flex justify-end gap-3">
-        <Button variant="primary" onClick={onCancel}>
+        <Button variant="primary" onClick={onCancel} data-autofocus>
           {cancelText}
         </Button>
         <Button variant="danger" onClick={onConfirm}>

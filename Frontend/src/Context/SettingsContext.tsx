@@ -8,7 +8,6 @@ import {
   useRef,
 } from 'react';
 import { Settings, initialSettings } from '../Models/types';
-import { useWebSocketContext } from './WebSocketContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 
 export const SETTINGS_STORAGE_KEY = 'screenloop.settings.v1';
@@ -56,18 +55,19 @@ export function SettingsProvider({ children }: SettingsProviderProps) {
   };
 
   const [settings, setSettings] = useState<Settings>(() => loadCachedSettings() ?? initialSettings);
-  useWebSocketContext();
 
-  const pendingBackendUpdateRef = useRef<Settings | null>(null);
+  // Only what the user changed: sending every setting would write back old values of
+  // settings the backend changed in the meantime.
+  const pendingBackendUpdateRef = useRef<Partial<Settings> | null>(null);
 
   const updateSettings = useCallback<SettingsUpdateContextType>(
     (newSettings, fromBackend = false) => {
+      if (!fromBackend) {
+        pendingBackendUpdateRef.current = { ...pendingBackendUpdateRef.current, ...newSettings };
+      }
       setSettings((prev) => {
         const updatedSettings: Settings = { ...prev, ...newSettings };
         saveCachedSettings(updatedSettings);
-        if (!fromBackend) {
-          pendingBackendUpdateRef.current = updatedSettings;
-        }
         return updatedSettings;
       });
     },

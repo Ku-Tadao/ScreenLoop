@@ -30,13 +30,16 @@ namespace ScreenLoop.Backend.App
         public static bool IsFirstRun { get; private set; } = false;
         private static readonly AutoResetEvent ShowWindowEvent = new AutoResetEvent(false);
         public static bool hasLoadedInitialSettings = false;
+        /// <summary>Completes once the folders for recordings and their metadata can be used.</summary>
+        public static Task FoldersReady { get; private set; } = Task.CompletedTask;
         public static PhotinoWindow? Window { get; private set; }
         private static readonly string LogFilePath =
           ScreenLoop.Backend.Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLoop", "logs.log"));
         private const string PipeName = "ScreenLoop_SingleInstance";
         private static Mutex? singleInstanceMutex;
         private static Thread? pipeServerThread;
-        private static int shutdownStarted;
+        private static readonly Lock shutdownLock = new();
+        private static bool hasShutDown;
         private static string appUrl = string.Empty;
         private const long maxFileSizeBytes = 10 * 1024 * 1024; // 10MB
         private const long trimTargetBytes = 8 * 1024 * 1024; // trim down to 8MB when limit is hit
@@ -123,6 +126,14 @@ namespace ScreenLoop.Backend.App
 
             ConfigureLogging();
 
+            // Without these a crash, or a failure in a task nobody awaits, leaves no trace in the log.
+            AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            {
+                Log.Fatal(e.ExceptionObject as Exception, "Unhandled exception");
+                if (e.IsTerminating) Log.CloseAndFlush();
+            };
+            TaskScheduler.UnobservedTaskException += (_, e) => Log.Error(e.Exception, "Unobserved task exception");
+
             VelopackApp.Build()
                 .OnBeforeUpdateFastCallback((v) =>
                 {
@@ -138,22 +149,7 @@ namespace ScreenLoop.Backend.App
                         return;
                     }
                     Log.Information($"Updating from version {currentVersion} to {v}");
-                    File.WriteAllText(Path.Combine(Path.GetTempPath(), "screenloop.tmp"), currentVersion.ToString());
-                })
-                .OnAfterUpdateFastCallback((v) =>
-                {
-                    string previousVersionPath = Path.Combine(Path.GetTempPath(), "screenloop.tmp");
-                    if (File.Exists(previousVersionPath))
-                    {
-                        string previousVersion = File.ReadAllText(previousVersionPath);
-                        Log.Information($"Updated from version {previousVersion} to {v}");
-                        Task.Run(async () =>
-                        {
-                            await Task.Delay(5000);
-                            _ = MessageService.SendFrontendMessage("ShowReleaseNotes", previousVersion);
-                        });
-                        File.Delete(previousVersionPath);
-                    }
+                    File.WriteAllText(UpdateService.PreviousVersionPath, currentVersion.ToString());
                 })
                 .OnFirstRun((v) =>
                 {
@@ -232,20 +228,26 @@ namespace ScreenLoop.Backend.App
                     _ = PresetsService.ApplyClipPreset("standard");
                 }
 
-                // Ensure content folder exists
-                if (!Directory.Exists(Settings.Instance.ContentFolder))
+                FoldersReady = StorageService.WaitForFolders();
+                // Load the library, then run data migrations, which move and rewrite the same files
+                Task.Run(async () =>
                 {
-                    Directory.CreateDirectory(Settings.Instance.ContentFolder);
-                }
-                _ = SettingsService.LoadContentFromFolderIntoState(true);
-
-                // Run data migrations
-                Task.Run(MigrationService.RunMigrations);
+                    // The window shows nothing until a library is loaded, so give it an empty one meanwhile.
+                    if (!FoldersReady.IsCompleted) await SettingsService.LoadContentFromFolderIntoState(true);
+                    await FoldersReady;
+                    await SettingsService.LoadContentFromFolderIntoState(true);
+                    MigrationService.RunMigrations();
+                });
 
                 // Start WebSocket and Load Settings
                 Task.Run(MessageService.StartWebsocket);
-                Task.Run(MessageService.StartLegacyPortFallback);
-                Task.Run(StorageService.EnsureStorageBelowLimit);
+                Task.Run(async () =>
+                {
+                    // Migrations move and rewrite the same files this may delete.
+                    await MigrationService.WaitForMigrationsAsync();
+                    StorageService.DeleteLeftoverWorkFiles();
+                    await StorageService.EnsureStorageBelowLimit();
+                });
 
                 // Check for updates now and every hour
                 UpdateService.StartPeriodicChecks();
@@ -253,10 +255,6 @@ namespace ScreenLoop.Backend.App
                 // Check if application was launched from startup
                 bool startMinimized = IsLaunchedFromStartup();
                 Log.Information($"Starting application{(startMinimized ? " minimized from startup" : "")}");
-                if (Settings.Instance.RunOnStartup)
-                {
-                    StartupService.SetStartupStatus(true);
-                }
 
                 AddNotifyIcon();
 
@@ -305,10 +303,28 @@ namespace ScreenLoop.Backend.App
 
         private static void Shutdown()
         {
-            if (Interlocked.Exchange(ref shutdownStarted, 1) != 0)
+            // The process ends as soon as a caller returns from here, so a second caller has to
+            // wait for the first: that one may still be finishing a recording.
+            if (!shutdownLock.TryEnter(TimeSpan.FromSeconds(30)))
                 return;
 
+            try
+            {
+                if (hasShutDown) return;
+                hasShutDown = true;
+                ShutdownCore();
+            }
+            finally
+            {
+                shutdownLock.Exit();
+            }
+        }
+
+        private static void ShutdownCore()
+        {
             Log.Information("Application shutting down.");
+
+            NotifyIconService.Hide();
 
             try { ContentServer.StopServer(); }
             catch (Exception ex) { Log.Warning(ex, "Error stopping content server"); }
@@ -351,54 +367,12 @@ namespace ScreenLoop.Backend.App
 
         public static void ConfigureLogging()
         {
-            PurgeOldLogs();
-
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
                 .WriteTo.Debug()
                 //.WriteTo.Debug(restrictedToMinimumLevel: Serilog.Events.LogEventLevel.Warning) // Remove restricted minimum level to show all logs but increase lag while debugging
                 .WriteTo.Sink(new TrimmingFileSink(LogFilePath, maxFileSizeBytes, trimTargetBytes, LogOutputTemplate))
                 .CreateLogger();
-        }
-
-        private static void PurgeOldLogs()
-        {
-            try
-            {
-                var logDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLoop");
-
-                if (!Directory.Exists(logDirectory))
-                    return;
-
-                var logFiles = Directory.GetFiles(logDirectory, "*.log");
-
-                if (logFiles.Length == 0)
-                    return;
-
-                // Get the first .log file found
-                var logFilePath = logFiles[0];
-                var fileInfo = new FileInfo(logFilePath);
-
-                if (!fileInfo.Exists || fileInfo.Length <= maxFileSizeBytes)
-                    return;
-
-                var lines = File.ReadAllLines(logFilePath).ToList();
-                if (lines.Count == 0)
-                    return;
-
-                var avgLineSize = Math.Max(1, fileInfo.Length / lines.Count);
-                var linesToKeep = (int)(trimTargetBytes / avgLineSize);
-
-                if (linesToKeep > 0 && linesToKeep < lines.Count)
-                {
-                    var recentLines = lines.Skip(lines.Count - linesToKeep).ToList();
-                    File.WriteAllLines(logFilePath, recentLines);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Error($"Error purging logs: {ex.Message}");
-            }
         }
 
         private static Size? _windowSizeBeforeFullscreen;
@@ -441,6 +415,16 @@ namespace ScreenLoop.Backend.App
             {
                 Log.Error(ex, "Error setting fullscreen state");
             }
+        }
+
+        /// <summary>Shows the window from any thread. Only the main thread may create it.</summary>
+        private static Task RequestApplicationWindow()
+        {
+            if (Window != null)
+                return BringApplicationWindowToForeground();
+
+            ShowWindowEvent.Set();
+            return Task.CompletedTask;
         }
 
         private static async Task ShowApplicationWindow()
@@ -613,20 +597,7 @@ namespace ScreenLoop.Backend.App
                                 string? message = reader.ReadLine();
                                 if (message == "SHOW_WINDOW")
                                 {
-                                    if (Window != null)
-                                    {
-                                        Window.SetMinimized(false);
-                                        Window.SetTopMost(true);
-                                        Thread.Sleep(200);
-                                        Window.SetTopMost(false);
-                                        Log.Information("Window brought to foreground directly from pipe server");
-                                    }
-                                    else
-                                    {
-                                        // Only signal the main thread to create the window if it doesn't exist
-                                        ShowWindowEvent.Set();
-                                        Log.Information("ShowWindowEvent set");
-                                    }
+                                    RequestApplicationWindow().GetAwaiter().GetResult();
                                 }
                             }
                         }
@@ -666,19 +637,17 @@ namespace ScreenLoop.Backend.App
 
                 using (var icon = new NotifyIcon())
                 {
-                    icon.Icon = Properties.Resources.icon;
                     icon.Text = "ScreenLoop";
-                    icon.Visible = true;
 
                     var menu = new ContextMenuStrip();
-                    menu.Items.Add("Open", null, async (s, e) => await ShowApplicationWindow());
+                    menu.Items.Add("Open", null, async (s, e) => await RequestApplicationWindow());
                     menu.Items.Add("Exit", null, (s, e) => Exit());
                     icon.ContextMenuStrip = menu;
 
                     icon.MouseDoubleClick += async (s, e) =>
                     {
                         if (e.Button == MouseButtons.Left)
-                            await ShowApplicationWindow();
+                            await RequestApplicationWindow();
                     };
 
                     NotifyIconService.Initialize(icon);

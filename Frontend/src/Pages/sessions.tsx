@@ -1,26 +1,24 @@
 import { Play } from 'lucide-react';
 import ContentPage from '../Components/ContentPage';
 import { useAppState } from '../Context/AppStateContext';
-import ContentCard from '../Components/ContentCard';
+import { ContentCardSkeleton } from '../Components/ContentCard';
+import type { ContentType } from '../Models/types';
+
+const SESSION_TYPES: ContentType[] = ['Session'];
 
 export default function Sessions() {
   const { recording } = useAppState();
 
-  // Pre-render the progress card element
-  const isRecordingFinishing = recording && recording.endTime !== null;
-  const progressCardElement = isRecordingFinishing ? (
-    <ContentCard key="recording-progress" type="Session" isLoading />
-  ) : null;
-
   return (
     <ContentPage
-      contentType="Session"
+      contentTypes={SESSION_TYPES}
       sectionId="sessions"
       title="Sessions"
+      emptyHint="Full recordings appear here when a capture ends."
       Icon={Play}
-      progressItems={isRecordingFinishing ? { recording: true } : {}}
-      isProgressVisible={isRecordingFinishing}
-      progressCardElement={progressCardElement}
+      progressCard={
+        recording?.endTime != null && <ContentCardSkeleton label="Finishing recording" />
+      }
     />
   );
 }

@@ -67,7 +67,7 @@ namespace ScreenLoop.Backend.Media
                 -17 => ("An existing file was in the way and could not be replaced.", false),
                 -22 => ("The video could not be processed. The source file may be corrupted or in an unsupported format.", false),
                 -24 => ("Too many files are open. Please restart ScreenLoop and try again.", false),
-                -28 => ("Ran out of disk space while writing temporary files. Free up space on your system drive (C:) and try again.", false),
+                -28 => ("Ran out of disk space while saving the video. Free up space on the drive that holds your recordings and try again.", false),
                 -30 => ("The output destination is read-only and cannot be written to.", false),
                 -32 => ("The video processing tool was closed unexpectedly before finishing.", false),
 
@@ -115,7 +115,8 @@ namespace ScreenLoop.Backend.Media
 
     public static class FFmpegService
     {
-        private const string FFmpegExecutable = "ffmpeg.exe";
+        // Absolute, so nothing that changes the working directory (a file dialog does) can hide it.
+        private static readonly string FFmpegExecutable = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
 
         // Parsing progress runs once per stderr line, so keep the pattern compiled and shared.
         private static readonly Regex ProgressTimeRegex = new(@"time=(\d+:\d+:\d+\.\d+)", RegexOptions.Compiled);
@@ -186,21 +187,21 @@ namespace ScreenLoop.Backend.Media
                 {
                     if (string.IsNullOrEmpty(e.Data)) return;
 
-                    // Log all FFmpeg stderr output
-                    Log.Information($"[Process {processId}] FFmpeg stderr: {e.Data}");
+                    var timeMatch = ProgressTimeRegex.Match(e.Data);
+                    if (!timeMatch.Success)
+                    {
+                        // Everything but the progress lines, which arrive twice a second.
+                        Log.Information($"[Process {processId}] FFmpeg stderr: {e.Data}");
+                        return;
+                    }
 
                     try
                     {
                         // Only try to parse time if we have total duration
                         if (totalDuration.HasValue)
                         {
-                            var timeMatch = ProgressTimeRegex.Match(e.Data);
-                            if (timeMatch.Success)
-                            {
-                                var ts = TimeSpan.Parse(timeMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-                                var progress = ts.TotalSeconds / totalDuration.Value;
-                                progressCallback?.Invoke(progress);
-                            }
+                            var ts = TimeSpan.Parse(timeMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                            progressCallback(ts.TotalSeconds / totalDuration.Value);
                         }
                     }
                     catch (Exception ex)
@@ -208,6 +209,13 @@ namespace ScreenLoop.Backend.Media
                         Log.Warning($"[Process {processId}] Failed to parse FFmpeg progress: {ex.Message}");
                     }
                 };
+
+                // An encode must not keep running after ScreenLoop has quit.
+                void KillOnExit(object? sender, EventArgs e)
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                }
+                AppDomain.CurrentDomain.ProcessExit += KillOnExit;
 
                 try
                 {
@@ -236,13 +244,17 @@ namespace ScreenLoop.Backend.Media
                     Log.Error($"[Process {processId}] Stack trace: {ex.StackTrace}");
                     throw;
                 }
+                finally
+                {
+                    AppDomain.CurrentDomain.ProcessExit -= KillOnExit;
+                }
             }
         }
 
         /// <summary>
         /// Runs ffmpeg without progress tracking (simple execution)
         /// </summary>
-        public static async Task RunSimple(IEnumerable<string> arguments, TimeSpan? timeout = null)
+        public static async Task RunSimple(IEnumerable<string> arguments)
         {
             if (!FFmpegExists())
             {
@@ -283,7 +295,7 @@ namespace ScreenLoop.Backend.Media
                     process.BeginOutputReadLine();
                     process.BeginErrorReadLine();
 
-                    using var cts = new CancellationTokenSource(timeout ?? DefaultHelperTimeout);
+                    using var cts = new CancellationTokenSource(DefaultHelperTimeout);
                     try
                     {
                         await process.WaitForExitAsync(cts.Token);
@@ -314,6 +326,16 @@ namespace ScreenLoop.Backend.Media
         /// </summary>
         public static async Task<byte[]> RunAndCaptureOutput(IEnumerable<string> arguments)
         {
+            using var ms = new MemoryStream();
+            await RunAndReadOutput(arguments, (stdout, token) => stdout.CopyToAsync(ms, token), DefaultHelperTimeout);
+            return ms.ToArray();
+        }
+
+        /// <summary>
+        /// Runs ffmpeg and hands its raw stdout to <paramref name="readOutput"/> while it runs
+        /// </summary>
+        private static async Task RunAndReadOutput(IEnumerable<string> arguments, Func<Stream, CancellationToken, Task> readOutput, TimeSpan timeout)
+        {
             if (!FFmpegExists())
             {
                 throw new FileNotFoundException($"FFmpeg executable not found at: {FFmpegExecutable}");
@@ -328,6 +350,7 @@ namespace ScreenLoop.Backend.Media
                 CreateNoWindow = true
             };
 
+            processInfo.ArgumentList.Add("-nostdin");
             foreach (var arg in arguments)
             {
                 processInfo.ArgumentList.Add(arg);
@@ -338,9 +361,8 @@ namespace ScreenLoop.Backend.Media
                 ffmpegProcess.Start();
 
                 // Read streams concurrently to prevent deadlocks from full buffers, using BaseStream for raw binary
-                using var cts = new CancellationTokenSource(DefaultHelperTimeout);
-                using var ms = new MemoryStream();
-                var stdoutTask = ffmpegProcess.StandardOutput.BaseStream.CopyToAsync(ms, cts.Token);
+                using var cts = new CancellationTokenSource(timeout);
+                var stdoutTask = readOutput(ffmpegProcess.StandardOutput.BaseStream, cts.Token);
                 var stderrTask = ffmpegProcess.StandardError.ReadToEndAsync(cts.Token);
 
                 try
@@ -361,8 +383,6 @@ namespace ScreenLoop.Backend.Media
                     Log.Error("FFmpeg error (exit={ExitCode}). Stderr={StdErr}", ffmpegProcess.ExitCode, ffmpegStdErr);
                     throw new Exception($"FFmpeg error: {ffmpegStdErr}");
                 }
-
-                return ms.ToArray();
             }
         }
 
@@ -524,6 +544,13 @@ namespace ScreenLoop.Backend.Media
         /// </summary>
         public static async Task<TimeSpan> GetVideoDuration(string videoFilePath, int maxRetries = 3, int delayMs = 2000)
         {
+            // The MP4 header already holds it. Starting ffmpeg only to print it takes about a second.
+            var headerDuration = (await Mp4BoxReader.ReadInfoAsync(videoFilePath))?.Duration ?? TimeSpan.Zero;
+            if (headerDuration > TimeSpan.Zero)
+            {
+                return headerDuration;
+            }
+
             for (int attempt = 1; attempt <= maxRetries; attempt++)
             {
                 try
@@ -553,15 +580,20 @@ namespace ScreenLoop.Backend.Media
         }
 
         /// <summary>
+        /// Formats a number for an ffmpeg argument. The default format writes values near zero as
+        /// 5.7E-14, which ffmpeg rejects as a time.
+        /// </summary>
+        public static string FormatNumber(double value) => value.ToString("0.######", CultureInfo.InvariantCulture);
+
+        /// <summary>
         /// Generates a thumbnail from a video at a specific timestamp
         /// </summary>
         public static async Task<byte[]> GenerateThumbnail(string inputFilePath, double timeSeconds, int width = 320)
         {
-            string timeString = timeSeconds.ToString(CultureInfo.InvariantCulture);
             var args = new[]
             {
                 "-y",
-                "-ss", timeString,
+                "-ss", FormatNumber(timeSeconds),
                 "-i", inputFilePath,
                 "-frames:v", "1",
                 "-vf", $"scale={width}:-1",
@@ -597,22 +629,22 @@ namespace ScreenLoop.Backend.Media
                 "-vf", $"scale={width}:-1",
                 "-qscale:v", quality.ToString(CultureInfo.InvariantCulture),
                 "-vframes", "1",
+                "-update", "1", // Without it a % in the file name is read as an image sequence pattern.
                 outputFilePath
             };
             await RunSimple(arguments);
         }
 
         /// <summary>
-        /// Extracts audio as PCM data for waveform generation. When the input has
-        /// multiple audio streams, mixes them all together via amix so the waveform
-        /// represents every audio device, not just whichever stream ffmpeg picks
-        /// by default.
+        /// Decodes audio to raw mono 16-bit PCM for waveform generation and streams it to
+        /// <paramref name="readPcm"/>. The first <paramref name="audioStreamCount"/> streams are mixed
+        /// together, so the waveform represents every audio device, not just whichever stream
+        /// ffmpeg picks by default.
         /// </summary>
-        public static async Task ExtractPcmAudio(string inputFilePath, string outputPcmPath, int sampleRate = 11025, int audioStreamCount = 1)
+        public static async Task ExtractPcmAudio(string inputFilePath, Func<Stream, CancellationToken, Task> readPcm, int sampleRate, int audioStreamCount)
         {
             var args = new List<string>
             {
-                "-y",
                 "-i", inputFilePath,
                 "-vn",
             };
@@ -625,6 +657,11 @@ namespace ScreenLoop.Backend.Media
                 args.Add("-map");
                 args.Add("[aout]");
             }
+            else
+            {
+                args.Add("-map");
+                args.Add("0:a:0");
+            }
 
             args.AddRange(new[]
             {
@@ -632,10 +669,10 @@ namespace ScreenLoop.Backend.Media
                 "-ar", sampleRate.ToString(CultureInfo.InvariantCulture),
                 "-f", "s16le",
                 "-acodec", "pcm_s16le",
-                outputPcmPath
+                "pipe:1"
             });
 
-            await RunSimple(args, PcmExtractionTimeout);
+            await RunAndReadOutput(args, readPcm, PcmExtractionTimeout);
         }
     }
 }

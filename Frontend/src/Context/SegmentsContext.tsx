@@ -1,13 +1,22 @@
-import { createContext, useContext, useState, ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type Dispatch,
+  type ReactNode,
+  type SetStateAction,
+} from 'react';
 import { Segment } from '../Models/types';
 
 interface SegmentsContextType {
   segments: Segment[];
   addSegment: (seg: Segment) => void;
-  updateSegment: (seg: Segment) => void;
-  updateSegmentsArray: (seg: Segment[]) => void;
+  /** Merges the given fields, so a late thumbnail cannot undo a drag or an audio change. */
+  updateSegment: (patch: Partial<Segment> & Pick<Segment, 'id'>) => void;
+  updateSegmentsArray: Dispatch<SetStateAction<Segment[]>>;
   removeSegment: (id: number) => void;
-  clearSegmentsForVideo: (fileName: string) => void;
   clearAllSegments: () => void;
 }
 
@@ -16,45 +25,33 @@ const SegmentsContext = createContext<SegmentsContextType | undefined>(undefined
 export const SegmentsProvider = ({ children }: { children: ReactNode }) => {
   const [segments, setSegments] = useState<Segment[]>([]);
 
-  const addSegment = (seg: Segment) => {
+  const addSegment = useCallback((seg: Segment) => {
     setSegments((prev) => [...prev, seg]);
-  };
+  }, []);
 
-  const updateSegment = (updatedSeg: Segment) => {
-    setSegments((prev) => prev.map((seg) => (seg.id === updatedSeg.id ? updatedSeg : seg)));
-  };
+  const updateSegment = useCallback<SegmentsContextType['updateSegment']>((patch) => {
+    setSegments((prev) => prev.map((seg) => (seg.id === patch.id ? { ...seg, ...patch } : seg)));
+  }, []);
 
-  const updateSegmentsArray = (newSegments: Segment[]) => {
-    setSegments(newSegments);
-  };
-
-  const removeSegment = (id: number) => {
+  const removeSegment = useCallback((id: number) => {
     setSegments((prev) => prev.filter((seg) => seg.id !== id));
-  };
+  }, []);
 
-  const clearSegmentsForVideo = (fileName: string) => {
-    setSegments((prev) => prev.filter((seg) => seg.fileName !== fileName));
-  };
+  const clearAllSegments = useCallback(() => setSegments([]), []);
 
-  const clearAllSegments = () => {
-    setSegments(() => []);
-  };
-
-  return (
-    <SegmentsContext.Provider
-      value={{
-        segments,
-        addSegment,
-        updateSegment,
-        removeSegment,
-        clearSegmentsForVideo,
-        updateSegmentsArray,
-        clearAllSegments,
-      }}
-    >
-      {children}
-    </SegmentsContext.Provider>
+  const value = useMemo(
+    () => ({
+      segments,
+      addSegment,
+      updateSegment,
+      updateSegmentsArray: setSegments,
+      removeSegment,
+      clearAllSegments,
+    }),
+    [segments, addSegment, updateSegment, removeSegment, clearAllSegments],
   );
+
+  return <SegmentsContext.Provider value={value}>{children}</SegmentsContext.Provider>;
 };
 
 export const useSegments = (): SegmentsContextType => {

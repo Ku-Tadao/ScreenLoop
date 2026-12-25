@@ -48,7 +48,9 @@ export default function GenericModal({ title, subtitle, description, type, onClo
           >
             {icon}
           </span>
-          <h2 className="mb-0 pr-8 text-base-content">{title}</h2>
+          <h2 id="modal-title" className="mb-0 min-w-0 break-words pr-8 text-base-content">
+            {title}
+          </h2>
         </div>
         {subtitle && <p className="mt-3 text-sm text-screen-muted">{subtitle}</p>}
         <Button
@@ -63,7 +65,7 @@ export default function GenericModal({ title, subtitle, description, type, onClo
       </div>
 
       <div className={`modal-body py-2 mt-4`}>
-        <div className="text-screen-muted whitespace-pre-line">{description}</div>
+        <div className="whitespace-pre-line break-words text-screen-muted">{description}</div>
       </div>
     </>
   );

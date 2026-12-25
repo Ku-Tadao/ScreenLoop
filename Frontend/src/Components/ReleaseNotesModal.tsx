@@ -1,7 +1,7 @@
 import { useContext, useEffect, useState } from 'react';
 import { gt, valid } from 'semver';
 import Markdown from 'markdown-to-jsx';
-import { CircleCheck, X, Calendar } from 'lucide-react';
+import { X } from 'lucide-react';
 import { GithubIcon } from './icons/BrandIcons';
 import { ReleaseNotesContext } from '../App';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
@@ -10,7 +10,7 @@ import Button from './Button';
 // Scoped styles for markdown content that cannot be expressed as overrides
 const contentStyles = `
   .release-content {
-    color: rgb(170, 176, 188);
+    color: var(--color-screen-muted);
     font-size: 0.85rem;
     line-height: 1.5;
   }
@@ -62,7 +62,6 @@ const contentStyles = `
     margin-top: 1rem;
     margin-bottom: 1.5rem;
     border: 1px solid var(--color-base-400);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   }
   .release-content hr {
     border: none;
@@ -84,12 +83,12 @@ const contentStyles = `
   }
   .release-content th {
     background-color: rgba(255, 255, 255, 0.04);
-    color: white;
+    color: var(--color-base-content);
     font-weight: 600;
   }
   .release-content strong,
   .release-content b {
-    color: white;
+    color: var(--color-base-content);
     font-weight: 600;
   }
   .release-content > *:first-child {
@@ -131,57 +130,29 @@ function formatAbsoluteDate(isoDate: string): string {
   }
 }
 
-function formatRelativeDate(isoDate: string): string | null {
-  try {
-    const then = new Date(isoDate).getTime();
-    if (Number.isNaN(then)) return null;
-    const diffSec = Math.max(0, Math.floor((Date.now() - then) / 1000));
-    if (diffSec < 60) return 'just now';
-    const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return `${diffMin}m ago`;
-    const diffHours = Math.floor(diffMin / 60);
-    if (diffHours < 24) return `${diffHours}h ago`;
-    const diffDays = Math.floor(diffHours / 24);
-    if (diffDays < 7) return `${diffDays}d ago`;
-    const diffWeeks = Math.floor(diffDays / 7);
-    if (diffWeeks < 5) return `${diffWeeks}w ago`;
-    const diffMonths = Math.floor(diffDays / 30);
-    if (diffMonths < 12) return `${diffMonths}mo ago`;
-    const diffYears = Math.floor(diffDays / 365);
-    return `${diffYears}y ago`;
-  } catch {
-    return null;
-  }
-}
-
-function getReleaseChannel(version: string): { text: string; className: string } | null {
-  if (version.includes('-beta')) {
-    return {
-      text: 'Beta',
-      className: 'bg-purple-500/15 text-purple-300 border-purple-500/30',
-    };
-  }
-  if (version.includes('-rc')) {
-    return {
-      text: 'RC',
-      className: 'bg-blue-500/15 text-blue-300 border-blue-500/30',
-    };
-  }
+function getReleaseChannel(version: string): string | null {
+  if (version.includes('-beta')) return 'Beta';
+  if (version.includes('-rc')) return 'RC';
   return null;
 }
 
 const markdownOverrides = {
   p: (props: any) => <p className="mb-2 leading-snug" {...props} />,
-  h1: (props: any) => <h1 className="text-lg font-bold mt-4 mb-2 text-white" {...props} />,
+  h1: (props: any) => <h1 className="text-lg font-bold mt-4 mb-2 text-base-content" {...props} />,
   h2: (props: any) => (
     <h2
-      className="text-base font-bold mt-3 mb-2 text-white pb-1 border-b border-base-400/60"
+      className="text-base font-bold mt-3 mb-2 text-base-content pb-1 border-b border-base-400/60"
       {...props}
     />
   ),
-  h3: (props: any) => <h3 className="text-sm font-semibold mt-3 mb-1.5 text-white" {...props} />,
+  h3: (props: any) => (
+    <h3 className="text-sm font-semibold mt-3 mb-1.5 text-base-content" {...props} />
+  ),
   h4: (props: any) => (
-    <h4 className="text-xs font-semibold mt-2 mb-1 text-white uppercase tracking-wide" {...props} />
+    <h4
+      className="text-xs font-semibold mt-2 mb-1 text-base-content uppercase tracking-wide"
+      {...props}
+    />
   ),
   a: (props: any) => {
     const { href, children } = props;
@@ -200,8 +171,8 @@ const markdownOverrides = {
       </a>
     );
   },
-  strong: (props: any) => <strong className="text-white font-semibold" {...props} />,
-  em: (props: any) => <em className="text-gray-300" {...props} />,
+  strong: (props: any) => <strong className="text-base-content font-semibold" {...props} />,
+  em: (props: any) => <em className="text-base-content" {...props} />,
   code: (props: any) => (
     <code
       className="bg-base-200 px-1.5 py-0.5 rounded text-[0.85em] text-primary border border-base-400/40"
@@ -216,7 +187,7 @@ const markdownOverrides = {
   ),
   blockquote: (props: any) => (
     <blockquote
-      className="border-l-4 border-primary/60 pl-4 italic my-4 text-gray-400 bg-white/[0.02] py-2 rounded-r-md"
+      className="border-l-4 border-primary/60 pl-4 italic my-4 text-screen-muted bg-white/[0.02] py-2 rounded-r-md"
       {...props}
     />
   ),
@@ -281,13 +252,13 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
       <style dangerouslySetInnerHTML={{ __html: contentStyles }} />
 
       {/* Header */}
-      <div className="flex items-start justify-between gap-4 pb-4 border-b border-base-400">
+      <div className="modal-header flex items-start justify-between gap-4 border-b pb-4">
         <div className="min-w-0">
-          <h2 className="font-bold text-2xl text-white leading-tight">What's New</h2>
-          <p className="text-sm text-gray-400 mt-0.5">
+          <h2 id="modal-title">What's New</h2>
+          <p className="text-sm text-screen-muted mt-0.5">
             {validFilterVersion
               ? `Updates since v${validFilterVersion}`
-              : 'Browse recent releases from ScreenLoop'}
+              : 'Recent ScreenLoop releases'}
           </p>
         </div>
         <Button variant="ghost" icon size="sm" onClick={onClose} aria-label="Close">
@@ -300,52 +271,29 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
         {isLoading ? (
           <ReleaseSkeleton />
         ) : filteredNotes.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-14 text-center">
-            <div className="flex items-center justify-center w-14 h-14 rounded-full bg-success/15 text-success border border-success/25 mb-4">
-              <CircleCheck size={30} />
-            </div>
-            <h3 className="text-lg font-semibold text-white mb-1">
-              {validFilterVersion ? "You're up to date!" : 'No release notes available'}
+          <div className="py-14 text-center">
+            <h3 className="font-semibold">
+              {validFilterVersion ? 'No newer releases' : 'No release notes available'}
             </h3>
-            <p className="text-sm text-gray-400 max-w-sm">
+            <p className="mt-1 text-sm text-screen-muted">
               {validFilterVersion
-                ? 'You are on the latest version of ScreenLoop. Check back after the next release for new changes.'
-                : 'We could not find any release notes to display right now.'}
+                ? 'This is the latest version of ScreenLoop.'
+                : 'ScreenLoop could not load them from GitHub.'}
             </p>
           </div>
         ) : (
           filteredNotes.map((note, index) => {
             const channel = getReleaseChannel(note.version);
             const isLatest = index === 0;
-            const relative = formatRelativeDate(note.releaseDate);
             const absolute = formatAbsoluteDate(note.releaseDate);
             return (
               <article key={note.version} className="relative">
                 {/* Version header */}
-                <div className="flex items-center gap-2 mb-4 flex-wrap">
-                  <span className="inline-flex items-center h-6 bg-primary/15 text-primary px-2.5 rounded-md text-xs font-semibold border border-primary/25 leading-none">
-                    v{note.version}
-                  </span>
-                  {isLatest && (
-                    <span className="inline-flex items-center h-6 bg-success/15 text-success px-2 rounded-md text-[11px] font-medium tracking-wide uppercase border border-success/25 leading-none">
-                      Latest
-                    </span>
-                  )}
-                  {channel && (
-                    <span
-                      className={`inline-flex items-center h-6 px-2 rounded-md text-[11px] font-medium tracking-wide uppercase border leading-none ${channel.className}`}
-                    >
-                      {channel.text}
-                    </span>
-                  )}
-                  <span
-                    className="ml-auto inline-flex items-center gap-1.5 text-xs text-gray-500"
-                    title={absolute}
-                  >
-                    <Calendar size={12} />
-                    {absolute}
-                    {relative && <span className="text-gray-600">· {relative}</span>}
-                  </span>
+                <div className="mb-3 flex flex-wrap items-baseline gap-2">
+                  <h3 className="text-base font-semibold">v{note.version}</h3>
+                  {isLatest && <span className="text-xs text-primary">Latest</span>}
+                  {channel && <span className="text-xs text-warning">{channel}</span>}
+                  <span className="ml-auto text-xs text-screen-muted">{absolute}</span>
                 </div>
 
                 {/* Content */}
@@ -356,9 +304,7 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
                 </div>
 
                 {/* Divider */}
-                {index < filteredNotes.length - 1 && (
-                  <div className="mt-8 h-px bg-gradient-to-r from-transparent via-base-400 to-transparent" />
-                )}
+                {index < filteredNotes.length - 1 && <hr className="mt-8 border-base-400" />}
               </article>
             );
           })
@@ -368,7 +314,7 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
       {/* Footer */}
       {!isLoading && filteredNotes.length > 0 && (
         <div className="mt-6 pt-4 border-t border-base-400 flex items-center justify-between gap-3">
-          <span className="text-xs text-gray-500">
+          <span className="text-xs text-screen-muted">
             Showing {filteredNotes.length} release
             {filteredNotes.length === 1 ? '' : 's'}
           </span>
