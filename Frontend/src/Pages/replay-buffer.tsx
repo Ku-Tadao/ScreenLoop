@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, FolderOpen, Mic2, MonitorPlay, Save } from 'lucide-react';
 import { useAppState, useSystemAudioLevel } from '../Context/AppStateContext';
 import { useSettings } from '../Context/SettingsContext';
@@ -7,6 +7,9 @@ import { useSelectedVideo } from '../Context/SelectedVideoContext';
 import ContentCard from '../Components/ContentCard';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import { useWebSocketContext } from '../Context/WebSocketContext';
+import { KeybindAction } from '../Models/types';
+import { shortcutFor } from '../Utils/KeyNames';
+import { useLocalHour } from '../Utils/useLocalHour';
 
 // Its own component because the level arrives several times a second while recording.
 function SystemAudioMeter({ isLive }: { isLive: boolean }) {
@@ -20,6 +23,46 @@ function SystemAudioMeter({ isLive }: { isLive: boolean }) {
       value={isLive ? level : 0}
       aria-label="System audio level"
     />
+  );
+}
+
+const formatLength = (total: number) => {
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return [minutes > 0 && `${minutes} min`, (seconds > 0 || minutes === 0) && `${seconds} s`]
+    .filter(Boolean)
+    .join(' ');
+};
+
+/** The set length, or while the buffer is still filling, how much a save would hold right now. */
+function BufferTime({ keptSince, length }: { keptSince: number | null; length: number }) {
+  const [now, setNow] = useState(Date.now);
+  const kept = keptSince === null ? 0 : Math.max(0, Math.floor((now - keptSince) / 1000));
+  const isFilling = keptSince !== null && kept < length;
+
+  useEffect(() => {
+    if (!isFilling) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isFilling]);
+
+  return (
+    <div>
+      <p className="text-sm text-screen-muted">
+        {keptSince === null
+          ? 'Replay length'
+          : isFilling
+            ? `Kept so far, up to ${formatLength(length)}`
+            : 'Kept and ready to save'}
+      </p>
+      <p className="buffer-time">
+        {isFilling
+          ? `${Math.floor(kept / 60)}:${String(kept % 60).padStart(2, '0')}`
+          : formatLength(length)
+              .split(' ')
+              .map((part, i) => (i % 2 ? <span key={i}>{part}</span> : part))}
+      </p>
+    </div>
   );
 }
 
@@ -49,8 +92,25 @@ export default function ReplayBuffer() {
       : isRecording
         ? 'Recording'
         : (preRecording?.status ?? 'Ready to record');
-  const minutes = Math.floor(settings.replayBufferDuration / 60);
-  const seconds = settings.replayBufferDuration % 60;
+  const now = useLocalHour();
+  const saveKeys = shortcutFor(settings, KeybindAction.SaveReplayBuffer);
+  const length = formatLength(settings.replayBufferDuration);
+
+  const keptSince =
+    isRecording && recording
+      ? new Date(recording.bufferStartTime ?? recording.startTime).getTime()
+      : null;
+
+  // Writing a long replay takes seconds, and a second save meanwhile is ignored.
+  const newestPath = buffers[0]?.filePath ?? '';
+  const [savingAfter, setSavingAfter] = useState<string | null>(null);
+  const isSaving = savingAfter === newestPath;
+  const save = () => {
+    sendMessageToBackend('SaveReplayBuffer');
+    setSavingAfter(newestPath);
+    // ponytail: a failed save sends nothing back, so the button simply returns after a while.
+    setTimeout(() => setSavingAfter(null), 10_000);
+  };
 
   return (
     <div className="workspace-page h-full overflow-y-auto">
@@ -58,44 +118,45 @@ export default function ReplayBuffer() {
         <h1>Replay Buffer</h1>
         <div className="capture-status" role="status">
           <span
-            className={`h-2 w-2 shrink-0 rounded-[2px] ${!isReady || preRecording ? 'bg-warning' : isRecording ? 'bg-screen-red' : 'bg-primary'}`}
+            className={`h-2.5 w-2.5 shrink-0 rounded-[3px] ${!isReady || preRecording ? 'bg-warning' : isRecording ? 'bg-screen-red' : 'bg-primary'}`}
           />
-          {statusLabel}
+          <span className="text-base-content">{statusLabel}</span>
+          {isReady && isRecording && recording?.game && (
+            <span className="truncate" title={recording.game}>
+              {recording.game}
+            </span>
+          )}
         </div>
       </header>
 
-      <main>
+      <div>
         <section className="buffer-panel" aria-label="Replay buffer status">
           <div className="buffer-main">
-            <div>
-              <p className="text-sm text-screen-muted">Replay length</p>
-              <p className="buffer-time">
-                {minutes > 0 && (
-                  <>
-                    {minutes}
-                    <span>min</span>
-                  </>
-                )}
-                {(seconds > 0 || minutes === 0) && (
-                  <>
-                    {seconds}
-                    <span>s</span>
-                  </>
-                )}
-              </p>
-            </div>
+            <BufferTime
+              key={keptSince}
+              keptSince={keptSince}
+              length={settings.replayBufferDuration}
+            />
             <div className="flex flex-col gap-2">
               <button
                 type="button"
-                className="btn btn-primary gap-2 px-5"
-                disabled={!isReady || !isRecording}
-                onClick={() => sendMessageToBackend('SaveReplayBuffer')}
+                className="btn btn-primary min-w-36 gap-2 px-5"
+                disabled={!isReady || !isRecording || isSaving}
+                onClick={save}
               >
                 <Save className="h-4 w-4" />
-                Save Replay
+                {isSaving ? 'Saving…' : 'Save Replay'}
               </button>
               <p className="text-center text-xs text-screen-muted">
-                {isRecording || preRecording ? 'Saves to Clips' : 'Start recording first'}
+                {!isRecording && !preRecording ? (
+                  'Start recording first'
+                ) : saveKeys ? (
+                  <>
+                    or press <kbd className="font-sans font-semibold">{saveKeys}</kbd>
+                  </>
+                ) : (
+                  'Saves to Clips'
+                )}
               </p>
             </div>
           </div>
@@ -167,9 +228,8 @@ export default function ReplayBuffer() {
                   content={item}
                   cacheFolder={appState.cacheFolder}
                   showNewBadge={settings.showNewBadgeOnVideos}
-                  onClick={setSelectedVideo}
-                  isSelected={false}
-                  isSelectionMode={false}
+                  now={now}
+                  onOpen={setSelectedVideo}
                 />
               ))}
             </div>
@@ -178,12 +238,14 @@ export default function ReplayBuffer() {
               <MonitorPlay aria-hidden="true" />
               <h3 className="font-semibold">No replays yet</h3>
               <p className="mt-1 text-sm text-screen-muted">
-                Start recording, then save a replay to keep what just happened.
+                {isRecording ? '' : 'Start recording. '}
+                {saveKeys ? `Press ${saveKeys}` : 'Choose Save Replay'} when something happens to
+                keep the last {length}.
               </p>
             </div>
           )}
         </section>
-      </main>
+      </div>
     </div>
   );
 }

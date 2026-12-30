@@ -128,8 +128,7 @@ namespace ScreenLoop.Backend.Media
                     File.Delete(finalPath);
                     throw new IOException("The details of the compressed video could not be saved, so the original was kept");
                 }
-                await ContentService.CreateThumbnail(finalPath, contentType);
-                await ContentService.CreateWaveformFile(finalPath, contentType);
+                await ContentService.CreateThumbnailAndWaveform(finalPath, contentType);
 
                 // An unknown source duration means the check above could not prove the copy complete.
                 if (Settings.Instance.RemoveOriginalAfterCompression && durationTs > TimeSpan.Zero)

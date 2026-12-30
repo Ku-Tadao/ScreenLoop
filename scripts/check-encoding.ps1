@@ -25,6 +25,11 @@ settings.ClipEncoder = "gpu";
 Check("-c:v av1_nvenc -preset p4 -rc vbr -cq 23 -b:v 0");
 settings.ClipVideoBitrate = 800;
 Check("-c:v av1_nvenc -preset p4 -rc vbr -b:v 800k");
+foreach (var (codec, encoder) in new[] { ("h264", "h264"), ("h265", "hevc"), ("av1", "av1") })
+foreach (var (preset, used) in new[] { ("hq", "p4"), ("losslesshp", "p4"), ("p7", "p7"), ("slow", codec == "av1" ? "p4" : "slow") }) {
+    (settings.ClipCodec, settings.ClipPreset) = (codec, preset);
+    Check($"-c:v {encoder}_nvenc -preset {used} -rc vbr -b:v 800k");
+}
 settings.ClipPreset = "quality";
 var amd = EncodingArgs.GetVideoCodecArgs(settings, GpuVendor.AMD);
 if (!amd.Contains("-usage transcoding -quality quality -rc vbr_peak -b:v 800k")) throw new Exception(amd);
@@ -74,6 +79,22 @@ foreach (var (moov, seconds) in new[] {
     File.WriteAllBytes(path, [.. Box("ftyp", new byte[8]), .. moov]);
     var actual = (await Mp4BoxReader.ReadInfoAsync(path))?.Duration.TotalSeconds;
     if (actual != seconds) throw new Exception($"Expected a duration of {seconds}; got {actual}");
+}
+
+// Tracks reserved for an app that never came are left out; silent tracks before a used one, or of an app, stay.
+static byte[] Trak(string name, params ulong[] packets) => Box("trak",
+    Box("mdia", Box("hdlr", new byte[8], "soun"u8.ToArray(), new byte[12]),
+        Box("minf", Box("stbl", Box("stsz", new byte[8], Num((ulong)packets.Length, 4), [.. packets.SelectMany(p => Num(p, 4))])))),
+    Box("udta", Box("name", System.Text.Encoding.UTF8.GetBytes(name))));
+foreach (var (traks, expected) in new[] {
+    (new[] { Trak("Full Mix", 6, 900), Trak("Audio Track 2", 6, 23), Trak("Audio Track 3", 6, 400), Trak("Audio Track 4", 6, 23), Trak("Audio Track 5", 6) }, 3),
+    ([Trak("Full Mix", 900), Trak("Audio Track 2", 6), Trak("Discord", 6, 23)], 3),
+    ([Trak("Full Mix", 6), Trak("Audio Track 2", 6), Trak("Audio Track 3", 6)], 2),
+    ([Trak("Full Mix", 900), Trak("Audio Track 2", 6), Trak("Audio Track 3")], 3) }) {
+    var path = Path.Combine(AppContext.BaseDirectory, "check.mp4");
+    File.WriteAllBytes(path, Box("moov", traks));
+    var kept = await Mp4BoxReader.ReadAudioTrackNamesAsync(path);
+    if (kept?.Count != expected) throw new Exception($"Expected {expected} audio tracks; got {kept?.Count}: {string.Join(", ", kept ?? [])}");
 }
 Console.WriteLine("Encoding regressions passed (CPU, NVIDIA, AMD, Intel, and unknown-hardware fallback).");
 

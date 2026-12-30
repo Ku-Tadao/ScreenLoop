@@ -25,9 +25,10 @@ namespace ScreenLoop.Backend.Media
                 switch (gpuVendor)
                 {
                     case GpuVendor.Nvidia:
+                        // FFmpeg dropped the older names (hq, ll, lossless...), but saved settings can still hold them.
                         string[] nvencPresets = codec == "av1"
                             ? ["p1", "p2", "p3", "p4", "p5", "p6", "p7"]
-                            : ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "slow", "medium", "fast", "hp", "hq", "bd", "ll", "llhq", "llhp", "lossless", "losslesshp"];
+                            : ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "slow", "medium", "fast"];
                         if (!nvencPresets.Contains(preset)) preset = "p4";
                         return $"-c:v {hardwareCodec}_nvenc -preset {preset} -rc vbr " +
                             (targetBitrate ? bitrate : $"-cq {gpuQuality} -b:v 0");

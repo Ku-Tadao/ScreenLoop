@@ -14,8 +14,8 @@ export function parseDraft(text: string, { min, max, step = 1 }: Limits): number
 }
 
 /**
- * Keeps typing and dragging local and commits once when the edit ends. Every settings update
- * sends the whole settings object, and a Settings message from the backend can arrive mid-edit.
+ * Keeps typing and dragging local and commits once when the edit ends. The backend saves every
+ * update, and a Settings message from it can arrive mid-edit.
  */
 export function useDraftNumber(value: number, onCommit: (next: number) => void, limits: Limits) {
   const [draft, setDraft] = useState<string | null>(null);

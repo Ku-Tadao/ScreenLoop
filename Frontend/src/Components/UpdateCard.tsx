@@ -7,7 +7,7 @@ export default function UpdateCard() {
 
   if (!updateInfo) return null;
 
-  const { status, version, progress } = updateInfo;
+  const { status, version, progress, message } = updateInfo;
 
   return (
     <div className="sidebar-card">
@@ -19,6 +19,7 @@ export default function UpdateCard() {
             : 'Update ready'}
       </h3>
       <p className="mt-0.5 truncate text-xs text-screen-muted">Version {version}</p>
+      {status === 'error' && <p className="mt-2 text-xs text-screen-muted">{message}</p>}
       {status === 'downloading' ? (
         <div className="mt-2 flex items-center gap-2">
           <div className="storage-bar flex-1">
@@ -40,13 +41,20 @@ export default function UpdateCard() {
           </Button>
         )
       )}
-      <button
-        type="button"
-        className="mt-2 text-xs text-primary hover:underline"
-        onClick={() => openReleaseNotesModal(__APP_VERSION__)}
-      >
-        Release notes
-      </button>
+      <div className="mt-2 flex justify-between text-xs text-primary">
+        <button
+          type="button"
+          className="hover:underline"
+          onClick={() => openReleaseNotesModal(__APP_VERSION__)}
+        >
+          Release notes
+        </button>
+        {status === 'error' && (
+          <button type="button" className="hover:underline" onClick={clearUpdateInfo}>
+            Dismiss
+          </button>
+        )}
+      </div>
     </div>
   );
 }

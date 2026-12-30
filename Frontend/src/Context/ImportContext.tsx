@@ -20,6 +20,10 @@ export function ImportProvider({ children }: { children: ReactNode }) {
   const [imports, setImports] = useState<Record<string, ImportProgress>>({});
 
   useEffect(() => {
+    // One import reports all its files under the same id, so a file that failed must not take the
+    // progress of the next one away.
+    const removeTimers = new Map<number, number>();
+
     const handleWebSocketMessage = (event: CustomEvent<any>) => {
       const data = event.detail;
 
@@ -39,14 +43,19 @@ export function ImportProvider({ children }: { children: ReactNode }) {
           },
         }));
 
+        clearTimeout(removeTimers.get(id));
         if (status === 'done' || status === 'error') {
-          setTimeout(() => {
-            setImports((prev) => {
-              const newImports = { ...prev };
-              delete newImports[id];
-              return newImports;
-            });
-          }, 3000); // Remove after 3 seconds
+          removeTimers.set(
+            id,
+            window.setTimeout(() => {
+              removeTimers.delete(id);
+              setImports((prev) => {
+                const newImports = { ...prev };
+                delete newImports[id];
+                return newImports;
+              });
+            }, 8000), // Long enough to read why a file failed
+          );
         }
       }
     };
@@ -55,6 +64,7 @@ export function ImportProvider({ children }: { children: ReactNode }) {
 
     return () => {
       window.removeEventListener('websocket-message', handleWebSocketMessage as EventListener);
+      removeTimers.forEach((timer) => clearTimeout(timer));
     };
   }, []);
 

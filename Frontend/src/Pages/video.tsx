@@ -13,8 +13,9 @@ import { frameUrl, videoUrl, waveformUrl } from '../Utils/MediaUrls';
 import { useSettings, useSettingsUpdater } from '../Context/SettingsContext';
 import { useAppState } from '../Context/AppStateContext';
 import { openFileLocation } from '../Utils/FileUtils';
+import { moveInMenu } from '../Utils/moveInMenu';
 import { useSelectedVideo } from '../Context/SelectedVideoContext';
-import { useSegments } from '../Context/SegmentsContext';
+import { exportAudio, useSegments } from '../Context/SegmentsContext';
 import { useClipping } from '../Context/ClippingContext';
 import { useWebSocketContext } from '../Context/WebSocketContext';
 import type { LucideIcon } from 'lucide-react';
@@ -46,8 +47,9 @@ import {
   Headphones,
   Copy,
   Check,
+  TriangleAlert,
 } from 'lucide-react';
-import SegmentCard from '../Components/SegmentCard';
+import SegmentCard, { SegmentAudioButton, TrackMixer } from '../Components/SegmentCard';
 import { useAudioTracks } from '../Hooks/useAudioTracks';
 import Button from '../Components/Button';
 import DropdownSelect from '../Components/DropdownSelect';
@@ -126,6 +128,11 @@ const formatTime = (time: number) => {
   return `${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}`;
 };
 
+const formatPreciseTime = (time: number) => {
+  const tenths = Math.max(0, Math.floor(time * 10 + 1e-6));
+  return `${formatTime(tenths / 10)}.${tenths % 10}`;
+};
+
 // Ruler steps in seconds, each with the number of parts its minor ticks split it into.
 const RULER_STEPS = [
   [0.1, 5],
@@ -202,6 +209,9 @@ const keepKeysOnPlayer = (event: React.MouseEvent) => {
 
 // Outside the component: the purity lint rule takes a Date.now() in its click handler for a render call.
 const newSegmentId = () => Date.now();
+
+const MIN_NEW_SEGMENT_SECONDS = 1;
+const FULL_VOLUME: Record<number, number> = {};
 
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5, 2] as const;
 const formatPlaybackRateLabel = (rate: number) => `${rate}x`;
@@ -327,6 +337,22 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     updateSegmentsArray,
     clearAllSegments,
   } = useSegments();
+  const segmentsRef = useRef(segments);
+  useLayoutEffect(() => {
+    segmentsRef.current = segments;
+  });
+  // Ctrl+Z: the segments as they were before each edit
+  const undoStackRef = useRef<Segment[][]>([]);
+  const rememberSegments = useCallback(() => {
+    undoStackRef.current.push(segmentsRef.current);
+  }, []);
+  const removeSegmentWithUndo = useCallback(
+    (id: number) => {
+      rememberSegments();
+      removeSegment(id);
+    },
+    [rememberSegments, removeSegment],
+  );
   const { clippingProgress } = useClipping();
   const { isConnected } = useWebSocketContext();
 
@@ -339,6 +365,8 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   const markerRef = useRef<HTMLDivElement>(null);
   const seekBarRef = useRef<HTMLInputElement>(null);
   const timeLabelRef = useRef<HTMLSpanElement>(null);
+  const barTimeRef = useRef<HTMLSpanElement>(null);
+  const mixerRef = useRef<HTMLDivElement>(null);
   const pendingScrollRef = useRef<number | null>(null);
   const zoomAnimationRef = useRef<number>(0);
   const speedButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -352,18 +380,15 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   // Audio tracks
   const audioTracks = useAudioTracks(videoRef, video);
   const [bookmarks, setBookmarks] = useState(video.bookmarks);
-  const [showAudioTracks, setShowAudioTracks] = useState(false);
-  const [timelineAudioMenu, setTimelineAudioMenu] = useState<{
-    segId: number;
-    x: number;
-    y: number;
-    flipUp: boolean;
-    visible: boolean;
-  } | null>(null);
 
   // Video state
   const currentTimeRef = useRef(0);
   const [duration, setDuration] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+  // A missing file fails before the page is on screen, and React drops the events of that time
+  useEffect(() => {
+    if (videoRef.current?.error) setLoadFailed(true);
+  }, []);
   const [zoom, setZoom] = useState(1);
 
   // Scale and pan state for zooming into the video element itself
@@ -379,22 +404,25 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     videoScaleRef.current = videoScale;
   }, [videoScale]);
 
+  // A mouse click leaves the focus on the page, so focus in here means the keyboard is used: it
+  // goes into the menu when that opens and back to the button when it closes.
+  const closeSpeedMenu = () => {
+    if (speedDropdownRef.current?.contains(document.activeElement)) speedButtonRef.current?.focus();
+    setShowSpeedMenu(false);
+  };
+
   // Close speed menu when clicking outside or pressing Escape
   useEffect(() => {
     if (!showSpeedMenu) return;
+    if (document.activeElement === speedButtonRef.current)
+      speedDropdownRef.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
 
     const handleClickOutside = (event: MouseEvent) => {
-      if (!speedDropdownRef.current?.contains(event.target as Node)) {
-        setShowSpeedMenu(false);
-        speedButtonRef.current?.blur();
-      }
+      if (!speedDropdownRef.current?.contains(event.target as Node)) setShowSpeedMenu(false);
     };
 
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setShowSpeedMenu(false);
-        speedButtonRef.current?.blur();
-      }
+      if (event.key === 'Escape') closeSpeedMenu();
     };
 
     document.addEventListener('mousedown', handleClickOutside);
@@ -404,15 +432,6 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
       document.removeEventListener('keydown', handleEscape);
     };
   }, [showSpeedMenu]);
-
-  // Close timeline audio menu when clicking outside
-  useEffect(() => {
-    if (!timelineAudioMenu?.visible) return;
-    const handleClickOutside = () =>
-      setTimelineAudioMenu((prev) => (prev ? { ...prev, visible: false } : null));
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [timelineAudioMenu?.visible]);
 
   // Clamp translation so the video remains at least partially visible
   const clampTranslate = (t: { x: number; y: number }) => {
@@ -537,13 +556,14 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   const controlsHideTimeoutRef = useRef<number | null>(null);
   const controlsShowTimeoutRef = useRef<number | null>(null);
   const isPointerOverControlsRef = useRef(false);
+  const controlsRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
     controlsVisibleRef.current = controlsVisible;
     if (!controlsVisible) {
       setShowSpeedMenu(false);
-      setShowAudioTracks(false);
+      mixerRef.current?.hidePopover();
       speedButtonRef.current?.blur();
     }
   }, [controlsVisible]);
@@ -551,6 +571,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   // Interaction state
   const [isDragging, setIsDragging] = useState(false);
   const [isInteracting, setIsInteracting] = useState(false);
+  const isInteractingRef = useRef(false);
   const [hoveredSegmentId, setHoveredSegmentId] = useState<number | null>(null);
   const [dragState, setDragState] = useState<{ id: number | null; offset: number }>({
     id: null,
@@ -565,6 +586,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     id: number;
     direction: 'start' | 'end';
     startClientX: number;
+    offset: number;
   } | null>(null);
 
   const videoWrapperClassName = [
@@ -584,6 +606,10 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     currentTimeRef.current = time;
     const { pixelsPerSecond: pps, duration: dur } = waveformStateRef.current;
     if (markerRef.current) markerRef.current.style.transform = `translateX(${time * pps}px)`;
+    const precise = `${formatPreciseTime(time)} / ${formatTime(dur)}`;
+    if (barTimeRef.current && barTimeRef.current.textContent !== precise) {
+      barTimeRef.current.textContent = precise;
+    }
     const seekBar = seekBarRef.current;
     const label = timeLabelRef.current;
     if (!seekBar || !label) return;
@@ -598,6 +624,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   }, []);
   useLayoutEffect(() => {
     waveformStateRef.current = { pixelsPerSecond, duration };
+    isInteractingRef.current = isInteracting;
     showTime(currentTimeRef.current);
   });
 
@@ -608,10 +635,6 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     () => [...segments].sort((a, b) => a.startTime - b.startTime),
     [segments],
   );
-  const segmentsRef = useRef(segments);
-  useEffect(() => {
-    segmentsRef.current = segments;
-  }, [segments]);
 
   // Track in-flight thumbnail requests to avoid stale overwrites
   const thumbnailReqTokenRef = useRef<Map<number, number>>(new Map());
@@ -716,21 +739,16 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     };
   }, [volume, isMuted, playbackRate, audioTracks.isMultiTrack]);
 
-  // Per-segment audio override state, kept in refs for the rAF loop below.
-  // `segmentsDirtyRef` is separate from the id ref because `null` is already
-  // the valid "no active segment" id, so id comparison alone can't detect a
-  // segment deletion when the deleted one was active.
-  const activeSegmentIdRef = useRef<number | null>(null);
-  const segmentsDirtyRef = useRef<boolean>(true);
   const [segmentMixActive, setSegmentMixActive] = useState(false);
+  // The mix now applied to the preview. Moving a segment keeps its mix, so it is not applied again.
+  const shownMixRef = useRef<{ muted: number[] | null; volumes: Record<number, number> | null }>({
+    muted: null,
+    volumes: null,
+  });
   const audioTracksRef = useRef(audioTracks);
   useLayoutEffect(() => {
     audioTracksRef.current = audioTracks;
   });
-
-  useEffect(() => {
-    segmentsDirtyRef.current = true;
-  }, [segments]);
 
   // Clean up overrides when multi-track is deactivated
   const {
@@ -749,6 +767,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     } else {
       setMuteOverrideForSync(null);
       setVolumeOverrideForSync(null);
+      shownMixRef.current = { muted: null, volumes: null };
     }
   }, [
     isMultiTrackForSync,
@@ -760,39 +779,57 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
 
   // Handle video playback time updates using requestAnimationFrame for smooth updates.
   // Also checks per-segment audio overrides each frame (cheap: one find + early return).
+  // Runs again when the segments change, so an edited mix applies while paused too.
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid) return;
     let rafId = 0;
-    const tick = () => {
+    let view = { left: 0, pps: 0, playheadInside: false };
+    const update = () => {
+      // Turn the page when the playhead runs out of a zoomed timeline. Only if it was in sight on
+      // the frame before, so scrolling or zooming away from it to look elsewhere is left alone.
+      const scroller = scrollContainerRef.current;
+      if (scroller) {
+        const pps = waveformStateRef.current.pixelsPerSecond;
+        const left = scroller.scrollLeft;
+        const x = vid.currentTime * pps - left;
+        const playheadInside = x >= 0 && x <= scroller.clientWidth;
+        if (
+          !playheadInside &&
+          view.playheadInside &&
+          view.left === left &&
+          view.pps === pps &&
+          !isInteractingRef.current
+        ) {
+          scroller.scrollLeft = left + x - scroller.clientWidth * 0.1;
+          view = { left: scroller.scrollLeft, pps, playheadInside: true };
+        } else view = { left, pps, playheadInside };
+      }
+      // After reading the scroll position: the other way around would force a layout every frame
       showTime(vid.currentTime);
 
       // Per-segment audio mute/volume override
       const at = audioTracksRef.current;
-      if (at.isMultiTrack) {
+      if (isMultiTrackForSync) {
         const t = vid.currentTime;
-        const segs = segmentsRef.current;
         // Segments are shared across videos; only this video's own may override its audio.
-        const activeSeg = segs.find(
+        const activeSeg = segments.find(
           (s) => s.fileName === video.fileName && t >= s.startTime && t <= s.endTime,
         );
-        const activeId = activeSeg?.id ?? null;
-
-        if (activeId !== activeSegmentIdRef.current || segmentsDirtyRef.current) {
-          activeSegmentIdRef.current = activeId;
-          segmentsDirtyRef.current = false;
-          setSegmentMixActive(Boolean(activeSeg?.mutedAudioTracks ?? activeSeg?.audioTrackVolumes));
-          if (activeSeg) {
-            // No saved mutes means "use the default mix", not "unmute Full Mix and every track".
-            at.setMuteOverride(activeSeg.mutedAudioTracks ?? null);
-            at.setVolumeOverride(activeSeg.audioTrackVolumes ?? null);
-          } else {
-            at.setMuteOverride(null);
-            at.setVolumeOverride(null);
-          }
+        // No saved mutes means "use the default mix", not "unmute Full Mix and every track".
+        const muted = activeSeg?.mutedAudioTracks ?? null;
+        // The export plays a track at 100% unless the segment says otherwise, whatever the mixer says
+        const volumes = activeSeg?.audioTrackVolumes ?? (muted && FULL_VOLUME);
+        if (muted !== shownMixRef.current.muted || volumes !== shownMixRef.current.volumes) {
+          shownMixRef.current = { muted, volumes };
+          setSegmentMixActive(Boolean(muted ?? volumes));
+          at.setMuteOverride(muted);
+          at.setVolumeOverride(volumes);
         }
       }
-
+    };
+    const tick = () => {
+      update();
       if (!vid.paused && !vid.ended) {
         rafId = requestAnimationFrame(tick);
       }
@@ -802,23 +839,23 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
       cancelAnimationFrame(rafId);
       rafId = requestAnimationFrame(tick);
     };
-    // Also covers seeks while paused, when the loop is not running
-    const syncTime = () => showTime(vid.currentTime);
     const onPause = () => {
       cancelAnimationFrame(rafId);
-      syncTime();
+      update();
     };
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
-    vid.addEventListener('seeking', syncTime);
+    // Also covers seeks while paused, when the loop is not running
+    vid.addEventListener('seeking', update);
+    update();
     if (!vid.paused) onPlay();
     return () => {
       vid.removeEventListener('play', onPlay);
       vid.removeEventListener('pause', onPause);
-      vid.removeEventListener('seeking', syncTime);
+      vid.removeEventListener('seeking', update);
       cancelAnimationFrame(rafId);
     };
-  }, [video.fileName, showTime]);
+  }, [video.fileName, showTime, segments, isMultiTrackForSync]);
 
   // Follow the timeline's own width; the window is not the only thing that changes it
   useLayoutEffect(() => {
@@ -872,11 +909,12 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     }
     if (isPointerOverControlsRef.current) return;
     controlsHideTimeoutRef.current = window.setTimeout(() => {
-      if (!isPointerOverControlsRef.current) {
-        setControlsVisible(false);
-        hideCursor();
-      }
       controlsHideTimeoutRef.current = null;
+      if (isPointerOverControlsRef.current) return;
+      // Tabbed into: hiding them now would throw the keyboard focus away
+      if (controlsRef.current?.querySelector(':focus-visible')) return scheduleControlsHide();
+      setControlsVisible(false);
+      hideCursor();
     }, 2500);
   };
 
@@ -969,7 +1007,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   }, [duration, containerWidth]); // Remove zoom from dependencies to prevent recreation
 
   const handleZoomChange = (increment: boolean) => {
-    if (!scrollContainerRef.current) return;
+    if (!scrollContainerRef.current || duration === 0) return;
 
     const container = scrollContainerRef.current;
     const scrollLeft = container.scrollLeft;
@@ -1159,6 +1197,14 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     setIsInteracting(true);
   };
 
+  // A press on the empty track or the ruler moves the playhead there and picks it up
+  const handleTimelineMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || duration === 0 || (e.target as Element).closest('button, [data-segment]'))
+      return;
+    handleTimelineClick(e);
+    handleMarkerDragStart(e);
+  };
+
   const handleMarkerDrag = (e: MouseEvent) => {
     if (!isDragging || !scrollContainerRef.current) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
@@ -1173,13 +1219,28 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
 
   // Add a new segment at the current video position
   const handleAddSegment = async () => {
-    if (!videoRef.current) return;
-    const start = videoRef.current.currentTime;
+    if (!videoRef.current || duration === 0) return;
+    // With the playhead at the very end there would be nothing left to put in the segment
+    const start = Math.max(
+      0,
+      Math.min(videoRef.current.currentTime, duration - MIN_NEW_SEGMENT_SECONDS),
+    );
     // Default to 10% of the visible timeline, capped at 2 minutes and clamped to video duration
     const visibleDuration = duration / zoom;
     const segmentDuration = Math.min(120, Math.max(6, visibleDuration * 0.1));
     const end = Math.min(start + segmentDuration, duration);
-    const ownSegments = segments.filter((s) => s.fileName === video.fileName);
+    // Continue with the mix of the last segment, or start with what the player's mixer plays now
+    const previous = [...segments]
+      .reverse()
+      .find((s) => s.fileName === video.fileName && s.mutedAudioTracks);
+    const mix =
+      previous ??
+      (audioTracks.isMultiTrack
+        ? {
+            mutedAudioTracks: [...audioTracks.mutedTracks],
+            audioTrackVolumes: { ...audioTracks.volumes },
+          }
+        : undefined);
 
     const newSegment: Segment = {
       id: newSegmentId(),
@@ -1193,16 +1254,30 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
       game: video.game,
       title: video.title,
       igdbId: video.igdbId,
-      mutedAudioTracks:
-        ownSegments.length > 0
-          ? ownSegments[ownSegments.length - 1].mutedAudioTracks
-          : audioTracks.isMultiTrack
-            ? [...audioTracks.mutedTracks]
-            : undefined,
+      mutedAudioTracks: mix?.mutedAudioTracks,
+      audioTrackVolumes: mix?.audioTrackVolumes,
     };
+    rememberSegments();
     addSegment(newSegment);
     // Kick off thumbnail generation; uses latest state and guards against stale overwrites
     refreshSegmentThumbnail(newSegment);
+  };
+
+  const undoSegments = () => {
+    let restored = undoStackRef.current.pop();
+    while (restored === segments) restored = undoStackRef.current.pop();
+    if (!restored) return;
+    // Only the timing and the order go back; a mix changed since then stays
+    const next = restored.map((old) => {
+      const now = segments.find((s) => s.id === old.id);
+      return now ? { ...now, startTime: old.startTime, endTime: old.endTime } : old;
+    });
+    updateSegmentsArray(next);
+    for (const seg of next) {
+      const now = segments.find((s) => s.id === seg.id);
+      const isStale = now ? now.startTime !== seg.startTime : seg.isLoading;
+      if (isStale && seg.fileName === video.fileName) void refreshSegmentThumbnail(seg);
+    }
   };
 
   // Failed clips stay in the list for a few seconds to show their error; they must not block a retry
@@ -1232,10 +1307,10 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
         startTime: s.startTime,
         endTime: s.endTime,
         igdbId: s.igdbId,
-        mutedAudioTracks: s.mutedAudioTracks,
-        audioTrackVolumes: s.audioTrackVolumes,
+        ...exportAudio(s),
       })),
     };
+    rememberSegments(); // Auto-Clear removes them once the clip is done
     setIsClipCreatePending(true);
     sendMessageToBackend('CreateClip', params);
   };
@@ -1262,6 +1337,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
       if (!cand) return;
       const delta = Math.abs(e.clientX - cand.startClientX);
       if (delta <= 3) return; // not enough movement yet
+      rememberSegments();
       setDragState({ id: cand.id, offset: cand.offset });
       setIsInteracting(true);
     }
@@ -1412,9 +1488,18 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     e: React.MouseEvent<HTMLDivElement>,
     id: number,
     direction: 'start' | 'end',
+    time: number,
   ) => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    const pos = e.clientX - scroller.getBoundingClientRect().left + scroller.scrollLeft;
     // Do not stop propagation so timeline click can still happen
-    resizeCandidateRef.current = { id, direction, startClientX: e.clientX };
+    resizeCandidateRef.current = {
+      id,
+      direction,
+      startClientX: e.clientX,
+      offset: pos / pixelsPerSecond - time,
+    };
   };
 
   const resizeSegment = (seg: Segment, direction: 'start' | 'end', time: number) => {
@@ -1444,6 +1529,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   ) => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
     e.preventDefault();
+    if (!e.repeat) rememberSegments();
     const delta = (e.shiftKey ? 1 : 0.1) * (e.key === 'ArrowLeft' ? -1 : 1);
     resizeSegment(seg, direction, (direction === 'start' ? seg.startTime : seg.endTime) + delta);
   };
@@ -1453,13 +1539,15 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
     if ((e.buttons & 1) !== 1 && resizingSegmentId == null) return;
     const rect = scrollContainerRef.current.getBoundingClientRect();
     const pos = e.clientX - rect.left + scrollContainerRef.current.scrollLeft;
-    const t = pos / pixelsPerSecond;
+    // Keep the edge as far from the pointer as it was when grabbed
+    const t = pos / pixelsPerSecond - (resizeCandidateRef.current?.offset ?? 0);
     // If no active resize yet, check if we should start (threshold)
     if (resizingSegmentId == null || !resizeDirection) {
       const cand = resizeCandidateRef.current;
       if (!cand) return;
       const delta = Math.abs(e.clientX - cand.startClientX);
       if (delta <= 3) return; // not enough movement
+      rememberSegments();
       setResizingSegmentId(cand.id);
       setResizeDirection(cand.direction);
       setIsInteracting(true);
@@ -1514,14 +1602,16 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
 
   // Stable callbacks: SegmentCard is memoized, and new functions would re-render every card
   const moveCard = useCallback(
-    (dragIndex: number, hoverIndex: number) =>
+    (dragIndex: number, hoverIndex: number) => {
+      rememberSegments();
       updateSegmentsArray((prev) => {
         const next = [...prev];
         const [removed] = next.splice(dragIndex, 1);
         next.splice(hoverIndex, 0, removed);
         return next;
-      }),
-    [updateSegmentsArray],
+      });
+    },
+    [updateSegmentsArray, rememberSegments],
   );
   const setSegmentMutedTracks = useCallback(
     (id: number, mutedAudioTracks: number[]) => updateSegment({ id, mutedAudioTracks }),
@@ -1669,12 +1759,21 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
   };
 
   const handleKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.ctrlKey || event.altKey || event.metaKey) return;
     if (document.querySelector('dialog[open]')) return;
     const target = event.target as HTMLElement;
+    if (event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'z') {
+      if (target.closest('input[type="number"], input[type="text"], textarea') || isInteracting)
+        return;
+      event.preventDefault();
+      undoSegments();
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    // Hidden controls can't be tabbed to
+    if (event.key === 'Tab') showControlsTemporarily();
     // The seek bar is left out: its own arrow step is a hundredth of a second
     const usesAllKeys = target.closest(
-      'input:not([data-seek]), textarea, select, [contenteditable="true"], [aria-haspopup="listbox"], [role="listbox"], [role="slider"]',
+      'input:not([data-seek]), textarea, select, [contenteditable="true"], [aria-haspopup="listbox"], [role="listbox"], [role="menu"], [role="slider"]',
     );
     if (usesAllKeys) return;
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
@@ -1701,7 +1800,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
       event.preventDefault();
       toggleMute();
       showControlsTemporarily();
-    } else if (key === 'Escape' && isFullscreen) {
+    } else if (key === 'Escape' && isFullscreen && !document.querySelector(':popover-open')) {
       event.preventDefault();
       setIsFullscreen(false);
     }
@@ -1756,6 +1855,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
             <video
               className="w-full h-full object-contain"
               src={videoUrl(video)}
+              onError={() => setLoadFailed(true)}
               ref={videoRef}
               onClick={onVideoClick}
               onDoubleClick={toggleFullscreen}
@@ -1771,12 +1871,20 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                 cursor: videoScale > 1 && isPanning ? 'grabbing' : undefined,
               }}
             />
+            {loadFailed && (
+              <div role="alert" className="ed-empty absolute inset-0 bg-black">
+                <TriangleAlert />
+                <p>This video can&apos;t be played</p>
+                <span>The file may have been moved, deleted or damaged.</span>
+              </div>
+            )}
           </div>
 
           <div
             className={`absolute left-0 right-0 bottom-0 bg-black/70 pb-2 flex flex-col gap-2 transition-[translate,opacity] duration-300 select-none ${isFullscreen ? '' : 'rounded-b-lg'} ${controlsVisible ? 'translate-y-0' : 'translate-y-full opacity-0 pointer-events-none'}`}
             // Slid off-screen rather than unmounted, so keep its controls out of the tab order.
             inert={!controlsVisible}
+            ref={controlsRef}
             onMouseDown={keepKeysOnPlayer}
             onMouseEnter={handleControlsMouseEnter}
             onMouseLeave={handleControlsMouseLeave}
@@ -1849,76 +1957,38 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
 
               <div className="flex items-center gap-2">
                 {audioTracks.isMultiTrack && (
-                  <div className="relative">
+                  <>
                     <button
-                      onClick={() => setShowAudioTracks(!showAudioTracks)}
+                      popoverTarget="player-mixer"
                       title="Audio tracks"
                       aria-label="Audio tracks"
-                      aria-expanded={showAudioTracks}
-                      className={`flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 ${showAudioTracks ? 'text-accent bg-accent/20' : ''}`}
+                      className="flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 has-[+:popover-open]:text-accent has-[+:popover-open]:bg-accent/20"
                     >
                       <Headphones className="w-4 h-4" />
                     </button>
                     <div
-                      className={`absolute bottom-full right-0 mb-2 p-2 bg-black/90 rounded-lg border border-base-400 min-w-48 z-50 transition-all duration-300 origin-bottom-right ${showAudioTracks ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-2 pointer-events-none'}`}
-                      inert={!showAudioTracks}
+                      ref={mixerRef}
+                      id="player-mixer"
+                      popover="auto"
+                      className="popover-menu ed-mixer"
                     >
-                      {audioTracks.tracks.map((track) => {
-                        const isMuted = audioTracks.mutedTracks.has(track.index);
-                        const vol = audioTracks.volumes[track.index] ?? 1;
-                        return (
-                          <div
-                            key={track.index}
-                            className="flex items-center justify-between gap-2 py-0.5"
-                          >
-                            <label className="flex items-center gap-2 min-w-0 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={!isMuted}
-                                onChange={() => audioTracks.toggleTrackMute(track.index)}
-                                className="checkbox checkbox-primary checkbox-xs shrink-0"
-                              />
-                              <span className="text-xs text-white/80 truncate select-none">
-                                {track.name.replace(' (Default)', '')}
-                              </span>
-                            </label>
-                            <div className="flex items-center gap-2 shrink-0">
-                              <input
-                                type="range"
-                                min="0"
-                                max="1"
-                                step="0.02"
-                                aria-label={`${track.name} volume`}
-                                value={vol}
-                                onChange={(e) =>
-                                  audioTracks.setTrackVolume(
-                                    track.index,
-                                    parseFloat(e.target.value),
-                                  )
-                                }
-                                className={`w-16 h-1 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:border-0 ${
-                                  isMuted
-                                    ? '[&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0'
-                                    : '[&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--color-accent)] [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--color-accent)]'
-                                }`}
-                                style={{
-                                  backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : vol) * 100}%, #4b5563 ${(isMuted ? 0 : vol) * 100}%)`,
-                                }}
-                              />
-                              <span className="text-[10px] text-white/50 w-7 text-right tabular-nums">
-                                {Math.round(vol * 100)}%
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {/* A segment with a mix of its own ignores this one, so these would do nothing */}
+                      <TrackMixer
+                        tracks={audioTracks.tracks}
+                        isMuted={(index) => audioTracks.mutedTracks.has(index)}
+                        volumes={audioTracks.volumes}
+                        disabled={segmentMixActive}
+                        onToggle={audioTracks.toggleTrackMute}
+                        onVolumeChange={audioTracks.setTrackVolume}
+                      />
                       {segmentMixActive && (
-                        <p className="max-w-52 pt-1.5 mt-1 text-[11px] leading-snug text-white/60 border-t border-base-400">
-                          The segment under the playhead plays its own mix.
+                        <p className="pt-1.5 mt-1 text-[11px] leading-snug text-white/60 border-t border-base-400">
+                          The segment under the playhead plays its own mix. Change it with the
+                          headphones button on that segment.
                         </p>
                       )}
                     </div>
-                  </div>
+                  </>
                 )}
 
                 <button
@@ -1951,20 +2021,20 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                     aria-label="Change playback speed"
                     aria-haspopup="menu"
                     aria-expanded={showSpeedMenu}
-                    onClick={() => {
-                      if (showSpeedMenu) {
-                        setShowSpeedMenu(false);
-                        speedButtonRef.current?.blur();
-                      } else {
-                        setShowSpeedMenu(true);
-                      }
-                    }}
+                    onClick={() => setShowSpeedMenu(!showSpeedMenu)}
                   >
                     <span>{formatPlaybackRateLabel(playbackRate)}</span>
                   </button>
                   <div
                     className={`absolute right-0 bottom-full z-50 mb-2 border rounded-md shadow-lg bg-black/90 border-base-400 transition-all duration-300 ${showSpeedMenu ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-2 pointer-events-none'}`}
                     inert={!showSpeedMenu}
+                    role="menu"
+                    aria-label="Playback speed"
+                    onKeyDown={(e) => {
+                      // The browser moves on from the button
+                      if (e.key === 'Tab') closeSpeedMenu();
+                      else moveInMenu(e);
+                    }}
                   >
                     <div className="flex flex-col">
                       {PLAYBACK_SPEEDS.map((speed) => {
@@ -1976,8 +2046,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                             aria-checked={isActive}
                             onClick={() => {
                               setPlaybackRateForPlayer(speed);
-                              setShowSpeedMenu(false);
-                              speedButtonRef.current?.blur();
+                              closeSpeedMenu();
                             }}
                             className={`flex w-full items-center justify-center px-3 py-1 cursor-pointer text-sm transition-colors ${isActive ? 'text-white bg-accent/20' : 'text-white/80 hover:text-white hover:bg-accent/10'}`}
                           >
@@ -2015,6 +2084,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
               width: `${duration * pixelsPerSecond}px`,
               minWidth: '100%',
             }}
+            onMouseDown={handleTimelineMouseDown}
           >
             {bookmarkGroups.map(({ left, items }) => {
               const [{ bookmark, time }] = items;
@@ -2067,6 +2137,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
               width: `${duration * pixelsPerSecond}px`,
               minWidth: '100%',
             }}
+            onMouseDown={handleTimelineMouseDown}
             onClick={handleTimelineClick}
           >
             {settings.showAudioWaveformInTimeline && (
@@ -2087,6 +2158,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
               return (
                 <div
                   key={seg.id}
+                  data-segment
                   className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors overflow-hidden rounded-r-sm rounded-l-sm shadow-md
                                                 bg-primary/20 border ${hoveredSegmentId === seg.id ? 'border-primary/60' : 'border-primary/20'}`}
                   style={{ left: `${left}px`, width: `${width}px` }}
@@ -2099,49 +2171,20 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                   onMouseDown={(e) => handleSegmentMouseDown(e, seg.id)}
                   onContextMenu={(e) => {
                     e.preventDefault();
-                    removeSegment(seg.id);
+                    removeSegmentWithUndo(seg.id);
                   }}
                 >
                   {audioTracks.isMultiTrack &&
                     video.audioTrackNames &&
                     video.audioTrackNames.length > 1 && (
-                      <button
-                        title="Segment audio"
-                        aria-label={`Audio of segment ${formatTime(seg.startTime)} - ${formatTime(seg.endTime)}`}
-                        className={`absolute top-[4px] right-[12px] flex items-center justify-center w-5 h-5 rounded z-10 cursor-pointer transition-opacity focus-visible:opacity-100 bg-black/45 text-white/70 hover:bg-black/65 ${hoveredSegmentId === seg.id || (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) ? 'opacity-100' : 'opacity-0'}`}
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) {
-                            setTimelineAudioMenu((prev) =>
-                              prev ? { ...prev, visible: false } : null,
-                            );
-                            return;
-                          }
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          const trackCount = video.audioTrackNames?.length ?? 0;
-                          const estimatedHeight = 16 + trackCount * 24;
-                          const fitsBelow = rect.bottom + 4 + estimatedHeight <= window.innerHeight;
-                          const top = fitsBelow
-                            ? rect.bottom + 4
-                            : Math.max(8, rect.top - 4 - estimatedHeight);
-                          const next = {
-                            segId: seg.id,
-                            x: rect.left,
-                            y: top,
-                            flipUp: !fitsBelow,
-                            visible: false,
-                          };
-                          setTimelineAudioMenu(next);
-                          requestAnimationFrame(() =>
-                            setTimelineAudioMenu((prev) =>
-                              prev ? { ...prev, visible: true } : null,
-                            ),
-                          );
-                        }}
-                      >
-                        <Headphones className="w-3 h-3" />
-                      </button>
+                      <SegmentAudioButton
+                        segment={seg}
+                        audioTrackNames={video.audioTrackNames}
+                        label={`${formatPreciseTime(seg.startTime)} - ${formatPreciseTime(seg.endTime)}`}
+                        className={`absolute top-[4px] right-[12px] flex items-center justify-center w-5 h-5 rounded z-10 cursor-pointer transition-opacity focus-visible:opacity-100 bg-black/45 text-white/70 hover:bg-black/65 [&_svg]:size-3 ${hoveredSegmentId === seg.id ? 'opacity-100' : 'opacity-0'}`}
+                        onMutedChange={setSegmentMutedTracks}
+                        onVolumesChange={setSegmentVolumes}
+                      />
                     )}
 
                   {(['start', 'end'] as const).map((edge) => {
@@ -2156,10 +2199,10 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                         aria-valuemin={edge === 'start' ? 0 : seg.startTime}
                         aria-valuemax={edge === 'start' ? seg.endTime : duration}
                         aria-valuenow={time}
-                        aria-valuetext={formatTime(time)}
+                        aria-valuetext={formatPreciseTime(time)}
                         onMouseDown={(e) => {
                           e.preventDefault();
-                          handleResizeMouseDown(e, seg.id, edge);
+                          handleResizeMouseDown(e, seg.id, edge, time);
                         }}
                         onKeyDown={(e) => handleResizeKeyDown(e, seg, edge)}
                         onKeyUp={refreshMovedThumbnail}
@@ -2174,94 +2217,6 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
             )}
           </div>
         </div>
-        {timelineAudioMenu &&
-          (() => {
-            const menuSeg = segments.find((s) => s.id === timelineAudioMenu.segId);
-            if (!menuSeg || !video.audioTrackNames) return null;
-            const mutedTracks = menuSeg.mutedAudioTracks ?? [];
-            const trackVolumes = menuSeg.audioTrackVolumes ?? {};
-            return (
-              <div
-                className={`fixed p-2 bg-black/90 rounded-lg border border-base-400 min-w-48 z-[200] cursor-default transition-all duration-300 ${
-                  timelineAudioMenu.visible
-                    ? 'opacity-100 translate-y-0 pointer-events-auto'
-                    : timelineAudioMenu.flipUp
-                      ? 'opacity-0 translate-y-2 pointer-events-none'
-                      : 'opacity-0 -translate-y-2 pointer-events-none'
-                }`}
-                style={{ left: timelineAudioMenu.x, top: timelineAudioMenu.y }}
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={(e) => e.stopPropagation()}
-              >
-                {video.audioTrackNames.map((name, i) => {
-                  const isMuted = mutedTracks.includes(i);
-                  const vol = trackVolumes[i] ?? 1;
-                  return (
-                    <div key={i} className="flex items-center justify-between gap-2 py-0.5">
-                      <label className="flex items-center gap-2 min-w-0 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!isMuted}
-                          onChange={() => {
-                            let newMuted: number[];
-                            if (isMuted) {
-                              // Enabling this track
-                              if (i === 0) {
-                                // Enabling Full Mix: mute all individual tracks
-                                newMuted = (video.audioTrackNames ?? [])
-                                  .map((_, idx) => idx)
-                                  .filter((idx) => idx !== 0);
-                              } else {
-                                // Enabling an individual track: mute Full Mix
-                                newMuted = mutedTracks.filter((t) => t !== i);
-                                if (!newMuted.includes(0)) newMuted.push(0);
-                              }
-                            } else {
-                              // Muting this track
-                              newMuted = [...mutedTracks, i];
-                            }
-                            updateSegment({ id: menuSeg.id, mutedAudioTracks: newMuted });
-                          }}
-                          className="checkbox checkbox-primary checkbox-xs shrink-0"
-                        />
-                        <span className="text-xs text-white/80 truncate">
-                          {name.replace(' (Default)', '')}
-                        </span>
-                      </label>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <input
-                          type="range"
-                          min="0"
-                          max="1"
-                          step="0.02"
-                          aria-label={`${name} volume`}
-                          value={vol}
-                          onChange={(e) => {
-                            const newVolumes = {
-                              ...trackVolumes,
-                              [i]: parseFloat(e.target.value),
-                            };
-                            updateSegment({ id: menuSeg.id, audioTrackVolumes: newVolumes });
-                          }}
-                          className={`w-16 h-1 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:border-0 ${
-                            isMuted
-                              ? '[&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0'
-                              : '[&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--color-accent)] [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--color-accent)]'
-                          }`}
-                          style={{
-                            backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : vol) * 100}%, #4b5563 ${(isMuted ? 0 : vol) * 100}%)`,
-                          }}
-                        />
-                        <span className="text-[10px] text-white/50 w-7 text-right tabular-nums">
-                          {Math.round(vol * 100)}%
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })()}
         <div className="editor-bar shrink-0" onMouseDown={keepKeysOnPlayer}>
           <div className="ed-group">
             <button
@@ -2291,7 +2246,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
           </div>
           {hasSegmentTools && (
             <>
-              <button className="ed-btn" onClick={handleAddSegment}>
+              <button className="ed-btn" onClick={handleAddSegment} disabled={duration === 0}>
                 {showNoSegmentsIndicator && <span className="ed-dot animate-pulse" />}
                 <SquarePlus />
                 <span>Add Segment</span>
@@ -2347,6 +2302,9 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
             </button>
           )}
 
+          <div className="ed-time">
+            <span ref={barTimeRef} title="Playhead position" />
+          </div>
           <div className="flex items-center gap-2 ml-auto">
             {hasSegmentTools && (
               <div className="ed-group">
@@ -2388,7 +2346,7 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
               <button
                 className="ed-btn"
                 onClick={() => handleZoomChange(true)}
-                disabled={zoom >= 500}
+                disabled={zoom >= 500 || duration === 0}
                 title="Zoom in"
                 aria-label="Zoom timeline in"
               >
@@ -2417,10 +2375,10 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
                 segment={seg}
                 index={index}
                 moveCard={moveCard}
-                formatTime={formatTime}
+                formatTime={formatPreciseTime}
                 isHovered={hoveredSegmentId === seg.id}
                 setHoveredSegmentId={setHoveredSegmentId}
-                removeSegment={removeSegment}
+                removeSegment={removeSegmentWithUndo}
                 audioTrackNames={video.audioTrackNames}
                 onMutedAudioTracksChange={setSegmentMutedTracks}
                 onAudioTrackVolumesChange={setSegmentVolumes}
@@ -2446,7 +2404,11 @@ function VideoEditor({ video, cacheFolder }: { video: Content; cacheFolder: stri
               variant="primary"
               size="sm"
               className="w-full h-10 py-0 hover:text-accent"
-              onClick={clearAllSegments}
+              onClick={() => {
+                rememberSegments();
+                clearAllSegments();
+              }}
+              title="Clear all segments (Ctrl+Z brings them back)"
               disabled={segments.length === 0}
             >
               <Trash2 className="w-4 h-4" />

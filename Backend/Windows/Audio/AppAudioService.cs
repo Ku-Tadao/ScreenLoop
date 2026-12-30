@@ -29,6 +29,12 @@ namespace ScreenLoop.Backend.Windows.Audio
         // An app still without a window after this many polls (started in the tray) is only looked at
         // once per this many polls: the scans are too costly to repeat every second for days.
         private const int MaxAttempts = 30;
+        // Kept open between polls. Opening them every second left 4 registry handles and about 45 KB
+        // behind each time, until a garbage collection that can be half an hour away.
+        private static volatile List<MMDevice>? _devices;
+
+        /// <summary>Call when the playback devices changed, so the next poll opens the current ones.</summary>
+        public static void InvalidateDevices() => _devices = null;
 
         public static void Reset()
         {
@@ -77,6 +83,7 @@ namespace ScreenLoop.Backend.Windows.Audio
             }
             catch (Exception ex)
             {
+                InvalidateDevices(); // one may have been unplugged since the last poll
                 Log.Warning($"Per-app audio: failed to look for apps: {ex.Message}");
             }
             return result;
@@ -126,26 +133,29 @@ namespace ScreenLoop.Backend.Windows.Audio
         {
             var playing = new List<int>();
             var idle = new List<int>();
-            using var enumerator = new MMDeviceEnumerator();
-            foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+            foreach (var device in _devices ??= GetPlaybackDevices())
             {
-                using (device)
+                device.AudioSessionManager.RefreshSessions();
+                var sessions = device.AudioSessionManager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
                 {
-                    var sessions = device.AudioSessionManager.Sessions;
-                    for (int i = 0; i < sessions.Count; i++)
-                    {
-                        using var session = sessions[i];
-                        if (session.IsSystemSoundsSession || session.State == AudioSessionState.AudioSessionStateExpired)
-                            continue;
-                        int pid = (int)session.GetProcessID;
-                        if (pid == 0) continue;
-                        bool audible = session.State == AudioSessionState.AudioSessionStateActive
-                            && session.AudioMeterInformation.MasterPeakValue > 0.0001f;
-                        (audible ? playing : idle).Add(pid);
-                    }
+                    using var session = sessions[i];
+                    if (session.IsSystemSoundsSession || session.State == AudioSessionState.AudioSessionStateExpired)
+                        continue;
+                    int pid = (int)session.GetProcessID;
+                    if (pid == 0) continue;
+                    bool audible = session.State == AudioSessionState.AudioSessionStateActive
+                        && session.AudioMeterInformation.MasterPeakValue > 0.0001f;
+                    (audible ? playing : idle).Add(pid);
                 }
             }
             return playing.Concat(idle).Distinct().ToList();
+        }
+
+        private static List<MMDevice> GetPlaybackDevices()
+        {
+            using var enumerator = new MMDeviceEnumerator();
+            return enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active).ToList();
         }
 
         private static Dictionary<int, (int Parent, string Exe)> SnapshotProcesses()

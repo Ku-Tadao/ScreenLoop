@@ -15,13 +15,12 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [remainingFiles, setRemainingFiles] = useState(files);
   const [gameOverrides, setGameOverrides] = useState<Record<string, string>>({});
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteStep, setDeleteStep] = useState<'none' | 'confirm' | 'left'>('none');
   const { content } = useAppState();
 
   const currentFile = remainingFiles[currentIndex];
   const totalCount = remainingFiles.length;
   const game = gameOverrides[currentFile.recoveryId] ?? currentFile.detectedGame ?? '';
-  const isConfirmingDelete = confirmDeleteId === currentFile.recoveryId;
   const knownGames = [...new Set(content.map((item) => item.game?.trim()))]
     .filter((name) => name && name !== 'Unknown')
     .sort();
@@ -39,6 +38,11 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
     }));
   };
 
+  const showFile = (index: number) => {
+    setCurrentIndex(index);
+    setDeleteStep('none');
+  };
+
   const handleAction = (action: 'recover' | 'delete' | 'skip') => {
     sendMessageToBackend('RecoveryConfirm', {
       recoveryId: currentFile.recoveryId,
@@ -53,6 +57,7 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
     }
     setRemainingFiles(newRemainingFiles);
     setCurrentIndex(Math.min(currentIndex, newRemainingFiles.length - 1));
+    setDeleteStep('left');
   };
 
   return (
@@ -85,7 +90,7 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
                 variant="ghost"
                 size="sm"
                 icon
-                onClick={() => setCurrentIndex(currentIndex - 1)}
+                onClick={() => showFile(currentIndex - 1)}
                 disabled={currentIndex === 0}
                 aria-label="Previous file"
               >
@@ -98,7 +103,7 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
                 variant="ghost"
                 size="sm"
                 icon
-                onClick={() => setCurrentIndex(currentIndex + 1)}
+                onClick={() => showFile(currentIndex + 1)}
                 disabled={currentIndex === totalCount - 1}
                 aria-label="Next file"
               >
@@ -144,13 +149,14 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
         </dl>
       </div>
 
-      {/* The keys stop React from reusing the old buttons, which would skip autoFocus on Cancel. */}
-      {isConfirmingDelete ? (
+      {/* The keys stop React from reusing the old buttons, which would skip autoFocus. Without it
+          the focus is lost each time the focused button goes away. */}
+      {deleteStep === 'confirm' ? (
         <div key="confirm" className="modal-action mt-6 items-center gap-3">
           <p className="mr-auto text-sm" role="alert">
             Delete this file from disk? This cannot be undone.
           </p>
-          <Button autoFocus onClick={() => setConfirmDeleteId(null)}>
+          <Button autoFocus onClick={() => setDeleteStep('left')}>
             Cancel
           </Button>
           <Button variant="danger" onClick={() => handleAction('delete')}>
@@ -162,7 +168,8 @@ export default function RecoveryModal({ files, onClose }: RecoveryModalProps) {
           <Button
             variant="danger"
             className="mr-auto"
-            onClick={() => setConfirmDeleteId(currentFile.recoveryId)}
+            autoFocus={deleteStep === 'left'}
+            onClick={() => setDeleteStep('confirm')}
           >
             Delete
           </Button>

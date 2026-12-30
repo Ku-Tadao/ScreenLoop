@@ -9,6 +9,7 @@ import {
   useMemo,
   useEffect,
   useCallback,
+  useDeferredValue,
   type ReactNode,
 } from 'react';
 import type { LucideIcon } from 'lucide-react';
@@ -22,6 +23,7 @@ import ConfirmationModal from './ConfirmationModal';
 import { useWebSocketContext } from '../Context/WebSocketContext';
 import { useSettings } from '../Context/SettingsContext';
 import { useCompression } from '../Context/CompressionContext';
+import { useLocalHour } from '../Utils/useLocalHour';
 
 // Where each library page was scrolled to, so leaving the editor returns to the same card.
 const scrollPositions: Record<string, number> = {};
@@ -58,13 +60,15 @@ export default function ContentPage({
 
   // Paths, not names: a clip and a session made in the same second share a file name.
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
-  const [isCtrlPressed, setIsCtrlPressed] = useState(false);
+  // Where a Shift click measures its range from.
+  const lastSelectedRef = useRef<string | null>(null);
+  const now = useLocalHour();
 
   const contentItems = useMemo(
     () => state.content.filter((video) => contentTypes.includes(video.type)),
     [state.content, contentTypes],
   );
-  const [selectedGames, setSelectedGames] = useState<string[]>(() => {
+  const [savedGames, setSavedGames] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem(`${sectionId}-filters`);
       return saved ? JSON.parse(saved) : [];
@@ -91,6 +95,12 @@ export default function ContentPage({
     }
     return uniqueGameList;
   }, [contentItems]);
+
+  // A saved game whose last file is gone has no checkbox to turn it off, so it must not filter.
+  const selectedGames = useMemo(
+    () => savedGames.filter((game) => uniqueGames.includes(game)),
+    [savedGames, uniqueGames],
+  );
 
   const filteredItems = useMemo(() => {
     let filtered = [...contentItems];
@@ -135,8 +145,15 @@ export default function ContentPage({
     return filtered;
   }, [contentItems, selectedGames, sortOption, favoriteFilter]);
 
+  // A library of a thousand takes over half a second to build, so the first screens come first and
+  // the rest follows without blocking a click. Going back to a scroll position needs all of it.
+  const shownItems = useDeferredValue(
+    filteredItems,
+    scrollPositions[sectionId] ? filteredItems : filteredItems.slice(0, 100),
+  );
+
   const handleGameFilterChange = (games: string[]) => {
-    setSelectedGames(games);
+    setSavedGames(games);
     localStorage.setItem(`${sectionId}-filters`, JSON.stringify(games));
   };
 
@@ -148,26 +165,37 @@ export default function ContentPage({
   // Only what is on screen counts as selected, so a filter can never leave files marked for
   // deletion that nobody can see.
   const selectedItems = useMemo(
-    () => filteredItems.filter((item) => selectedPaths.has(item.filePath)),
-    [filteredItems, selectedPaths],
+    () =>
+      filteredItems.filter(
+        (item) =>
+          selectedPaths.has(item.filePath) &&
+          // Its file is being read, and the card itself cannot be picked either.
+          compressionProgress[item.filePath]?.status !== 'compressing',
+      ),
+    [filteredItems, selectedPaths, compressionProgress],
   );
-  const isSelectionMode = isCtrlPressed || selectedItems.length > 0;
+  const selectedKb = selectedItems.reduce((sum, item) => sum + (item.fileSizeKb ?? 0), 0);
 
-  const handleCardClick = useCallback(
-    (video: Content, ctrlKey: boolean) => {
-      // The click knows about Ctrl even when it was pressed before the window had focus.
-      if (!isSelectionMode && !ctrlKey) {
-        setSelectedVideo(video);
-        return;
+  // In a ref so that the handler keeps its identity: the cards are memoised on it.
+  const filteredItemsRef = useRef(filteredItems);
+  useEffect(() => {
+    filteredItemsRef.current = filteredItems;
+  }, [filteredItems]);
+
+  const handleSelect = useCallback((video: Content, isRange: boolean) => {
+    const paths = filteredItemsRef.current.map((item) => item.filePath);
+    const to = paths.indexOf(video.filePath);
+    const from = isRange ? paths.indexOf(lastSelectedRef.current ?? '') : -1;
+    lastSelectedRef.current = video.filePath;
+    setSelectedPaths((prev) => {
+      if (from >= 0) {
+        return new Set([...prev, ...paths.slice(Math.min(from, to), Math.max(from, to) + 1)]);
       }
-      setSelectedPaths((prev) => {
-        const next = new Set(prev);
-        if (!next.delete(video.filePath)) next.add(video.filePath);
-        return next;
-      });
-    },
-    [isSelectionMode, setSelectedVideo],
-  );
+      const next = new Set(prev);
+      if (!next.delete(video.filePath)) next.add(video.filePath);
+      return next;
+    });
+  }, []);
 
   const handleDeleteSelected = useCallback(() => {
     if (selectedItems.length === 0 || !isConnected) return;
@@ -196,11 +224,9 @@ export default function ContentPage({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (document.querySelector('dialog[open]')) return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-
-      if (e.key === 'Control') {
-        setIsCtrlPressed(true);
-      }
+      // A card's checkbox is an input too, but it has no use for these keys.
+      if (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') return;
+      if (e.target instanceof HTMLTextAreaElement) return;
 
       if (e.ctrlKey && e.key === 'a') {
         e.preventDefault();
@@ -221,27 +247,8 @@ export default function ContentPage({
       }
     };
 
-    // Always process the release, even behind a modal: otherwise opening one while
-    // Ctrl is held leaves the flag stuck on and every later click toggles selection.
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Control') {
-        setIsCtrlPressed(false);
-      }
-    };
-
-    // The window never sees the keyup if focus leaves while Ctrl is held (alt-tab, or
-    // the OS taking focus for the folder picker), so clear the flag on blur too.
-    const handleBlur = () => setIsCtrlPressed(false);
-
     window.addEventListener('keydown', handleKeyDown);
-    window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('blur', handleBlur);
-
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('blur', handleBlur);
-    };
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [selectedItems, filteredItems, handleDeleteSelected]);
 
   useLayoutEffect(() => {
@@ -303,19 +310,20 @@ export default function ContentPage({
       </div>
 
       {contentItems.length > 0 || progressCard ? (
-        <div className="library-grid">
+        <div className="library-grid" data-selecting={selectedItems.length > 0 || undefined}>
           {progressCard}
 
-          {filteredItems.map((video) => (
+          {shownItems.map((video) => (
             <ContentCard
               key={`${video.type}:${video.fileName}`}
               content={video}
               cacheFolder={state.cacheFolder}
               compression={compressionProgress[video.filePath]}
               showNewBadge={showNewBadgeOnVideos}
-              onClick={handleCardClick}
+              now={now}
+              onOpen={setSelectedVideo}
+              onSelect={handleSelect}
               isSelected={selectedPaths.has(video.filePath)}
-              isSelectionMode={isSelectionMode}
             />
           ))}
 
@@ -355,6 +363,11 @@ export default function ContentPage({
           >
             <span className="mr-1 text-sm tabular-nums" role="status">
               {selectedItems.length} selected
+              <span className="ml-2 text-screen-muted">
+                {selectedKb >= 1024 * 1024
+                  ? `${(selectedKb / 1024 / 1024).toFixed(1)} GB`
+                  : `${(selectedKb / 1024).toFixed(1)} MB`}
+              </span>
             </span>
             <Button
               variant="danger"

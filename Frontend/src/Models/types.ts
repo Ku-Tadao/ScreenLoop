@@ -92,6 +92,8 @@ export interface Bookmark {
 export interface Recording {
   startTime: Date;
   endTime: Date;
+  /** When the last save emptied the replay buffer; not set before the first one. */
+  bufferStartTime?: Date | null;
   game: string;
   coverImageId?: string;
 }
@@ -148,50 +150,6 @@ export type ClipResolution = 'Original' | '480p' | '720p' | '1080p' | '1440p' | 
 export type ClipFPS = 0 | 24 | 30 | 60 | 120 | 144;
 export type ClipAudioQuality = '64k' | '96k' | '128k' | '192k' | '256k' | '320k';
 export type ClipAudioCodec = 'opus' | 'aac';
-export type CpuClipPreset =
-  | 'ultrafast'
-  | 'superfast'
-  | 'veryfast'
-  | 'faster'
-  | 'fast'
-  | 'medium'
-  | 'slow'
-  | 'slower'
-  | 'veryslow';
-export type NvidiaClipPreset =
-  | 'slow'
-  | 'medium'
-  | 'fast'
-  | 'hp'
-  | 'hq'
-  | 'bd'
-  | 'll'
-  | 'llhq'
-  | 'llhp'
-  | 'lossless'
-  | 'losslesshp';
-export type Av1NvencPreset = 'p1' | 'p2' | 'p3' | 'p4' | 'p5' | 'p6' | 'p7';
-export type AmdClipPreset = 'quality' | 'transcoding' | 'lowlatency' | 'ultralowlatency';
-export type IntelClipPreset = 'fast' | 'medium' | 'slow';
-export type SvtAv1ClipPreset =
-  | 'svt-4'
-  | 'svt-5'
-  | 'svt-6'
-  | 'svt-7'
-  | 'svt-8'
-  | 'svt-9'
-  | 'svt-10'
-  | 'svt-11'
-  | 'svt-12'
-  | 'svt-13';
-export type ClipPreset =
-  | CpuClipPreset
-  | NvidiaClipPreset
-  | Av1NvencPreset
-  | AmdClipPreset
-  | IntelClipPreset
-  | SvtAv1ClipPreset;
-
 export type VideoQualityPreset = 'low' | 'standard' | 'high' | 'custom';
 export type ClipQualityPreset = 'low' | 'standard' | 'high' | 'custom';
 
@@ -211,7 +169,7 @@ export const DEFAULT_MENU_ITEMS: MenuItemPreference[] = [
 export const MENU_ITEM_CONTENT_TYPES: Record<MenuItemId, ContentType[]> = {
   'Full Sessions': ['Session'],
   'Replay Buffer': ['Buffer'],
-  Clips: ['Clip'],
+  Clips: ['Clip', 'Buffer'],
   Settings: [],
 };
 
@@ -274,7 +232,7 @@ export interface Settings {
   clipFps: ClipFPS;
   clipAudioQuality: ClipAudioQuality;
   clipAudioCodec: ClipAudioCodec;
-  clipPreset: ClipPreset;
+  clipPreset: string;
   clipKeepSeparateAudioTracks: boolean;
   keybindings: Keybind[];
   whitelist: Game[];

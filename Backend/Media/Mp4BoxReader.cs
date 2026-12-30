@@ -11,25 +11,33 @@ namespace ScreenLoop.Backend.Media
     /// </summary>
     internal static class Mp4BoxReader
     {
+        // The AAC encoder turns silence into packets of 6 bytes, and one of 23 every 256 packets.
+        private const int LargestSilentPacket = 32;
+
         /// <summary>
-        /// Returns the raw per-track names of all audio tracks in the file, in
+        /// Returns the raw per-track names of the audio tracks in the file, in
         /// container order. An entry is null when the track has no `udta/name`
         /// atom, which lets callers fall back to other probes (e.g. ffmpeg's
-        /// standard title/handler_name tags) before labeling. Returns null
+        /// standard title/handler_name tags) before labeling. Tracks at the end that
+        /// were reserved for an app but never got any sound are left out. Returns null
         /// when the file isn't parsable as ISO-BMFF, or when it contains fewer
         /// than two audio tracks.
         /// </summary>
         public static async Task<List<string?>?> ReadAudioTrackNamesAsync(string filePath)
         {
-            var names = (await ReadInfoAsync(filePath))?.AudioTrackNames;
-            return names?.Count >= 2 ? names : null;
+            if (await ReadInfoAsync(filePath) is not { AudioTrackNames: { Count: >= 2 } names } info) return null;
+            // OBSService names a track without an app "Audio Track N".
+            while (names.Count > 2 && info.SilentAudioTracks.Contains(names.Count - 1) && names[^1] == $"Audio Track {names.Count}")
+                names.RemoveAt(names.Count - 1);
+            return names;
         }
 
         /// <summary>
-        /// Returns the duration and the raw name of every audio track, or null when the file
-        /// isn't parsable as ISO-BMFF. Duration is zero when the header doesn't hold it.
+        /// Returns the duration, the raw name of every audio track and the indexes of the silent ones,
+        /// or null when the file isn't parsable as ISO-BMFF. Duration is zero when the header doesn't
+        /// hold it.
         /// </summary>
-        public static async Task<(TimeSpan Duration, List<string?> AudioTrackNames)?> ReadInfoAsync(string filePath)
+        public static async Task<(TimeSpan Duration, List<string?> AudioTrackNames, HashSet<int> SilentAudioTracks)?> ReadInfoAsync(string filePath)
         {
             try
             {
@@ -45,9 +53,10 @@ namespace ScreenLoop.Backend.Media
                 if (moov == null) return null;
 
                 var rawNames = new List<string?>();
-                ParseMoov(moov, rawNames);
+                var silentTracks = new HashSet<int>();
+                ParseMoov(moov, rawNames, silentTracks);
 
-                return (ReadDuration(moov), rawNames);
+                return (ReadDuration(moov), rawNames, silentTracks);
             }
             catch (Exception ex)
             {
@@ -136,13 +145,14 @@ namespace ScreenLoop.Backend.Media
 
         // Walks `trak` boxes inside the moov payload and, for each audio trak,
         // appends its `udta/name` content (or null if absent) in container order.
-        private static void ParseMoov(byte[] moov, List<string?> audioTrackNames)
+        private static void ParseMoov(byte[] moov, List<string?> audioTrackNames, HashSet<int> silentTracks)
         {
             foreach (var trak in EnumerateBoxes(moov, 0, moov.Length))
             {
                 if (trak.Type != "trak") continue;
 
                 bool isAudio = false;
+                bool isSilent = false;
                 string? trackName = null;
 
                 foreach (var child in EnumerateBoxes(moov, trak.PayloadStart, trak.PayloadLength))
@@ -151,14 +161,16 @@ namespace ScreenLoop.Backend.Media
                     {
                         foreach (var mdiaChild in EnumerateBoxes(moov, child.PayloadStart, child.PayloadLength))
                         {
-                            if (mdiaChild.Type != "hdlr") continue;
                             // hdlr: fullbox(4) + pre_defined(4) + handler_type(4) + ...
-                            if (mdiaChild.PayloadLength >= 12)
+                            if (mdiaChild.Type == "hdlr" && mdiaChild.PayloadLength >= 12)
                             {
                                 string handlerType = Encoding.ASCII.GetString(moov, mdiaChild.PayloadStart + 8, 4);
                                 isAudio = handlerType == "soun";
                             }
-                            break;
+                            else if (mdiaChild.Type == "minf")
+                            {
+                                isSilent = HoldsOnlySilence(moov, mdiaChild);
+                            }
                         }
                     }
                     else if (child.Type == "udta")
@@ -179,9 +191,36 @@ namespace ScreenLoop.Backend.Media
 
                 if (isAudio)
                 {
+                    if (isSilent) silentTracks.Add(audioTrackNames.Count);
                     audioTrackNames.Add(trackName);
                 }
             }
+        }
+
+        // Judges by the packet sizes in `minf/stbl/stsz`, so nothing has to be decoded. A fragmented
+        // file (a recording cut off by a crash) lists no packets there and counts as not silent.
+        private static bool HoldsOnlySilence(byte[] moov, BoxSpan minf)
+        {
+            foreach (var stbl in EnumerateBoxes(moov, minf.PayloadStart, minf.PayloadLength))
+            {
+                if (stbl.Type != "stbl") continue;
+                foreach (var stsz in EnumerateBoxes(moov, stbl.PayloadStart, stbl.PayloadLength))
+                {
+                    // fullbox(4) + size shared by all packets(4), 0 when they differ + count(4) + sizes(4 each)
+                    if (stsz.Type != "stsz" || stsz.PayloadLength < 12) continue;
+                    uint sharedSize = ReadUInt32BE(moov, stsz.PayloadStart + 4);
+                    uint count = ReadUInt32BE(moov, stsz.PayloadStart + 8);
+                    if (count == 0) return false;
+                    if (sharedSize != 0) return sharedSize <= LargestSilentPacket;
+                    if (count > (stsz.PayloadLength - 12) / 4) return false;
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (ReadUInt32BE(moov, stsz.PayloadStart + 12 + i * 4) > LargestSilentPacket) return false;
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
 
         // Iterates direct children of a box region, yielding each child's

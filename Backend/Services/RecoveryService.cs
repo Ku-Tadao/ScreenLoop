@@ -14,6 +14,9 @@ namespace ScreenLoop.Backend.Services
         // Concurrent: "recover all" sends one confirmation per file and each runs on its own thread.
         private static readonly ConcurrentDictionary<string, OrphanedFile> _pendingRecoveries = new();
 
+        // A lost cache folder makes the whole library recoverable; hundreds of ffmpegs at once stall the PC.
+        private static readonly SemaphoreSlim _recoverySlots = new(2);
+
         public static async Task CheckForOrphanedFilesAsync()
         {
             try
@@ -216,6 +219,7 @@ namespace ScreenLoop.Backend.Services
 
         private static async Task RecoverFile(OrphanedFile orphanedFile, string? detectedGame)
         {
+            await _recoverySlots.WaitAsync();
             try
             {
                 Log.Information($"Recovering file: {orphanedFile.FileName}");
@@ -233,24 +237,28 @@ namespace ScreenLoop.Backend.Services
 
                 DateTime createdAt = File.GetCreationTime(orphanedFile.FilePath);
 
-                await ContentService.CreateMetadataFile(
+                bool metadataSaved = await ContentService.CreateMetadataFile(
                     orphanedFile.FilePath,
                     orphanedFile.Type,
                     gameName,
                     null,
                     null,
                     createdAt != DateTime.MinValue ? createdAt : null,
-                    igdbId: null
+                    audioTrackNames: await ContentService.ReadAudioTrackNames(orphanedFile.FilePath)
                 );
+                if (!metadataSaved) throw new IOException("its details could not be saved");
 
-                await ContentService.CreateThumbnail(orphanedFile.FilePath, orphanedFile.Type);
-                await ContentService.CreateWaveformFile(orphanedFile.FilePath, orphanedFile.Type);
+                await ContentService.CreateThumbnailAndWaveform(orphanedFile.FilePath, orphanedFile.Type);
 
                 Log.Information($"Successfully recovered: {orphanedFile.FileName}");
             }
             catch (Exception ex)
             {
                 Log.Error($"Failed to recover file {orphanedFile.FileName}: {ex.Message}");
+            }
+            finally
+            {
+                _recoverySlots.Release();
             }
         }
 

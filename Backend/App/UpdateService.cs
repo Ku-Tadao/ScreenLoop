@@ -133,9 +133,9 @@ namespace ScreenLoop.Backend.App
         {
             if (!Core.Models.Settings.Instance.AutoInstallUpdates) return;
 
-            // A session recording, export or import would be cut off by the restart. The replay buffer
-            // is not waited for: it always runs, and its unsaved footage is lost on any restart.
-            if (IsRecordingSession || Media.ClipService.IsBusy || Media.CompressionService.IsBusy || Media.ImportService.IsBusy)
+            // A session recording, replay save, export or import would be cut off by the restart. The replay
+            // buffer is not waited for: it always runs, and its unsaved footage is lost on any restart.
+            if (IsRecordingSession || OBSService.IsBusy || Media.ClipService.IsBusy || Media.CompressionService.IsBusy || Media.ImportService.IsBusy)
             {
                 Log.Information("Auto-install: ScreenLoop is busy; trying again at the next update check");
                 return;
@@ -158,6 +158,9 @@ namespace ScreenLoop.Backend.App
             }
 
             var targetRelease = LatestUpdateInfo.TargetFullRelease;
+
+            // A replay that is being saved gets the time to finish.
+            SpinWait.SpinUntil(() => !OBSService.IsBusy, TimeSpan.FromSeconds(30));
 
             try
             {

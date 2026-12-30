@@ -101,7 +101,7 @@ function App() {
       <div className="h-full shrink-0">
         <Menu selectedMenu={selectedMenu} onSelectMenu={handleMenuSelection} />
       </div>
-      <div className="min-w-0 flex-1 max-h-full overflow-auto">
+      <main className="min-w-0 flex-1 max-h-full overflow-auto">
         <Suspense
           fallback={
             <div className="flex h-full items-center justify-center" role="status">
@@ -111,7 +111,7 @@ function App() {
         >
           {renderContent()}
         </Suspense>
-      </div>
+      </main>
     </div>
   );
 }

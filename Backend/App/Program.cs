@@ -32,6 +32,9 @@ namespace ScreenLoop.Backend.App
         public static bool hasLoadedInitialSettings = false;
         /// <summary>Completes once the folders for recordings and their metadata can be used.</summary>
         public static Task FoldersReady { get; private set; } = Task.CompletedTask;
+
+        /// <summary>Completes when the GPU is known, which the first recording needs.</summary>
+        public static Task GpuDetected { get; private set; } = Task.CompletedTask;
         public static PhotinoWindow? Window { get; private set; }
         private static readonly string LogFilePath =
           ScreenLoop.Backend.Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLoop", "logs.log"));
@@ -217,15 +220,30 @@ namespace ScreenLoop.Backend.App
                 SettingsService.SaveSettings();
                 if (IsFirstRun)
                 {
-                    StartupService.SetStartupStatus(true);
+                    // Damaged settings are no reason to switch autostart on for someone who had it off.
+                    Settings.Instance.RunOnStartup = SettingsService.LoadProblem == null || StartupService.GetStartupStatus();
+                    SettingsService.SelectDefaultDevices();
+                    _ = PresetsService.ApplyVideoPreset("high");
+                    _ = PresetsService.ApplyClipPreset("standard");
+                }
+
+                // Both take up to a second and nothing before the first recording needs them.
+                GpuDetected = Task.Run(() =>
+                {
                     AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
                     if (AppState.Instance.GpuVendor == GeneralUtils.GpuVendor.Nvidia)
                     {
                         AppState.Instance.CudaComputeCapability = GeneralUtils.DetectCudaComputeCapability();
                     }
-                    SettingsService.SelectDefaultDevices();
-                    _ = PresetsService.ApplyVideoPreset("high");
-                    _ = PresetsService.ApplyClipPreset("standard");
+                });
+                if (Settings.Instance.RunOnStartup)
+                {
+                    Task.Run(() =>
+                    {
+                        // Points the entry at this copy of the app again if it was moved or removed.
+                        StartupService.SetStartupStatus(true);
+                        Settings.Instance.RunOnStartup = StartupService.GetStartupStatus();
+                    });
                 }
 
                 FoldersReady = StorageService.WaitForFolders();

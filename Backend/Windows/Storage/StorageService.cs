@@ -3,6 +3,7 @@ using ScreenLoop.Backend.Media;
 using ScreenLoop.Backend.Services;
 using ScreenLoop.Backend.Shared;
 using Serilog;
+using System.Runtime.InteropServices;
 
 namespace ScreenLoop.Backend.Windows.Storage
 {
@@ -87,6 +88,13 @@ namespace ScreenLoop.Backend.Windows.Storage
                 return (0, 0);
             }
         }
+
+        /// <summary>Free bytes for a folder, or null when unknown. Unlike DriveInfo this works for network folders.</summary>
+        public static long? GetFreeBytes(string folder) =>
+            GetDiskFreeSpaceEx(Path.TrimEndingDirectorySeparator(folder) + "\\", out long free, 0, 0) ? free : null;
+
+        [DllImport("kernel32.dll", EntryPoint = "GetDiskFreeSpaceExW", CharSet = CharSet.Unicode)]
+        private static extern bool GetDiskFreeSpaceEx(string folder, out long available, nint total, nint totalFree);
 
         public static string FolderUnavailableMessage
         {

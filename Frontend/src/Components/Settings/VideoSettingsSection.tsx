@@ -64,6 +64,9 @@ export default function VideoSettingsSection({
 }: VideoSettingsSectionProps) {
   const appState = useAppState();
 
+  const engineHelp = appState.hasLoadedObs
+    ? undefined
+    : 'Available once the recording engine has loaded.';
   const isConstantQuality = settings.rateControl === 'CRF' || settings.rateControl === 'CQP';
   const bitrateKbps = settings.rateControl === 'CBR' ? settings.bitrate : settings.maxBitrate;
   const availableRecordingCodecs = appState.codecs.filter((codec) =>
@@ -119,7 +122,8 @@ export default function VideoSettingsSection({
     <>
       {appState.recording && (
         <SettingWarning>
-          Recording is on. Quality, buffer and audio changes apply the next time recording starts.
+          Recording is on. Quality, buffer, audio and capture method changes apply the next time
+          recording starts.
         </SettingWarning>
       )}
       <section>
@@ -136,9 +140,11 @@ export default function VideoSettingsSection({
         />
 
         <div className="setting-rows">
-          <SettingRow label="Encoder">
+          <SettingRow label="Encoder" help={engineHelp}>
             <DropdownSelect
               ariaLabel="Encoder"
+              // The backend picks the matching codec, which it can only do from a loaded list.
+              disabled={!appState.hasLoadedObs}
               items={[
                 ...(settings.encoder === 'gpu' ||
                 appState.codecs.some((codec) => codec.isHardwareEncoder)
@@ -161,12 +167,7 @@ export default function VideoSettingsSection({
             />
           </SettingRow>
 
-          <SettingRow
-            label="Video codec"
-            help={
-              appState.hasLoadedObs ? undefined : 'Available once the recording engine has loaded.'
-            }
-          >
+          <SettingRow label="Video codec" help={engineHelp}>
             <DropdownSelect
               ariaLabel="Video codec"
               items={codecOptions}
@@ -224,14 +225,18 @@ export default function VideoSettingsSection({
                     type="button"
                     className="link link-primary"
                     onClick={() =>
-                      updateSettings({ rateControl: 'CBR', videoQualityPreset: 'custom' })
+                      updateSettings({
+                        rateControl: 'CBR',
+                        replayBufferMaxSize: getBufferMaxSizeMb(settings, { rateControl: 'CBR' }),
+                        videoQualityPreset: 'custom',
+                      })
                     }
                   >
                     Use a set bitrate
                   </button>
                 </>
               ) : (
-                'Higher values look better and make larger files.'
+                `Higher values look better and make larger files. This is up to about ${formatMb(Math.round((bitrateKbps * 3600) / 8000))} per hour.`
               )
             }
           >
@@ -239,7 +244,7 @@ export default function VideoSettingsSection({
               ariaLabel="Video bitrate"
               items={withSaved(bitrates, bitrateKbps).map((value) => ({
                 value: String(value),
-                label: `${value} kbps`,
+                label: value >= 1000 ? `${value / 1000} Mbps` : `${value} kbps`,
               }))}
               value={String(bitrateKbps)}
               disabled={isConstantQuality}
@@ -279,7 +284,7 @@ export default function VideoSettingsSection({
         <div className="setting-rows">
           <SettingRow
             label="Buffer length"
-            help={`Saves up to the last ${formatLength(bufferLength.current)}. Uses at most ${formatMb(bufferMb)} of memory.`}
+            help={`Saves up to the last ${formatLength(bufferLength.current)}. Uses about ${formatMb(bufferMb)} of memory.`}
           >
             <div className="flex items-center gap-3">
               <input
@@ -293,6 +298,7 @@ export default function VideoSettingsSection({
           <SettingToggle
             name="alwaysRecord"
             label="Always record in the background"
+            help="Starts the replay buffer when ScreenLoop opens. Turning this off does not stop a recording that is on."
             checked={settings.alwaysRecord}
             onChange={(alwaysRecord) => updateSettings({ alwaysRecord })}
           />

@@ -151,7 +151,7 @@ namespace ScreenLoop.Backend.Media
             string baseTypeFolder = PathUtils.Combine(contentFolder, FolderNames.GetVideoFolderName(contentType));
 
             int importedCount = 0;
-            int failedCount = 0;
+            var failures = new List<string>();
 
             for (int i = 0; i < selectedFiles.Length; i++)
             {
@@ -175,13 +175,16 @@ namespace ScreenLoop.Backend.Media
                 // Validate file extension is MP4
                 if (!fileExtension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
                 {
-                    failedCount++;
+                    failures.Add($"{originalFileName}: only MP4 files are allowed");
                     Log.Error($"Skipping {originalFileName}: Only MP4 files are allowed");
                     continue;
                 }
 
                 try
                 {
+                    if (await FFmpegService.GetVideoDuration(sourceFile, maxRetries: 1) == TimeSpan.Zero)
+                        throw new InvalidDataException("the file is damaged");
+
                     // Create target directory with game subfolder
                     string targetFolder = PathUtils.Combine(baseTypeFolder, "Unknown");
                     Directory.CreateDirectory(targetFolder);
@@ -215,57 +218,14 @@ namespace ScreenLoop.Backend.Media
                     // Extract recording date from file
                     DateTime recordingDate = File.GetCreationTime(sourceFile);
 
-                    // Probe audio track layout so the multi-track player UI
-                    // activates for imported recordings that carry more than
-                    // one audio stream. Primary probe: walk the MP4 box tree
-                    // directly (catches OBS's custom `trak/udta/name` atoms,
-                    // which ffmpeg's mov demuxer doesn't surface). Fallback
-                    // probe: parse `ffmpeg -i` stderr for standard `title` /
-                    // non-generic `handler_name` tags on tracks the MP4 box
-                    // walker didn't find a name for.
-                    List<string>? audioTrackNames = null;
-                    var rawNames = await Mp4BoxReader.ReadAudioTrackNamesAsync(sourceFile);
-                    if (rawNames != null)
-                    {
-                        bool anyUnnamed = rawNames.Exists(n => string.IsNullOrWhiteSpace(n));
-                        if (anyUnnamed)
-                        {
-                            try
-                            {
-                                string probeOutput = await FFmpegService.GetMetadata(sourceFile);
-                                var ffmpegNames = FFmpegService.ExtractAudioTrackNames(probeOutput);
-                                if (ffmpegNames != null)
-                                {
-                                    int common = Math.Min(ffmpegNames.Count, rawNames.Count);
-                                    for (int t = 0; t < common; t++)
-                                    {
-                                        if (string.IsNullOrWhiteSpace(rawNames[t]) && !string.IsNullOrWhiteSpace(ffmpegNames[t]))
-                                        {
-                                            rawNames[t] = ffmpegNames[t];
-                                        }
-                                    }
-                                }
-                            }
-                            catch (Exception probeEx)
-                            {
-                                Log.Warning($"FFmpeg track-name fallback failed for {originalFileName}: {probeEx.Message}");
-                            }
-                        }
-
-                        audioTrackNames = new List<string>(rawNames.Count);
-                        for (int t = 0; t < rawNames.Count; t++)
-                        {
-                            string? name = rawNames[t];
-                            audioTrackNames.Add(string.IsNullOrWhiteSpace(name) ? $"Track {t + 1}" : name!);
-                        }
-                        Log.Information($"Detected {audioTrackNames.Count} audio tracks in {originalFileName}: {string.Join(", ", audioTrackNames)}");
-                    }
+                    List<string>? audioTrackNames = await ContentService.ReadAudioTrackNames(sourceFile);
 
                     // Send progress after file copy
                     await SendProgress(25);
 
                     // Create metadata file with detected game name and date
-                    await ContentService.CreateMetadataFile(targetFilePath, contentType, "Unknown", null, originalFileName.Replace("_", " "), recordingDate != DateTime.MinValue ? recordingDate : null, isImported: true, audioTrackNames: audioTrackNames);
+                    bool metadataSaved = await ContentService.CreateMetadataFile(targetFilePath, contentType, "Unknown", null, originalFileName.Replace("_", " "), recordingDate != DateTime.MinValue ? recordingDate : null, isImported: true, audioTrackNames: audioTrackNames);
+                    if (!metadataSaved) throw new IOException("its details could not be saved");
 
                     // Ensure file is fully written to disk/network before thumbnail generation
                     await GeneralUtils.EnsureFileReady(targetFilePath);
@@ -273,20 +233,14 @@ namespace ScreenLoop.Backend.Media
                     // Send progress after metadata creation
                     await SendProgress(50);
 
-                    // Create thumbnail image
-                    await ContentService.CreateThumbnail(targetFilePath, contentType);
-
-                    // Send progress after thumbnail creation
-                    await SendProgress(75);
-
-                    await ContentService.CreateWaveformFile(targetFilePath, contentType);
+                    await ContentService.CreateThumbnailAndWaveform(targetFilePath, contentType);
 
                     importedCount++;
                     Log.Information($"Successfully imported {originalFileName}");
                 }
                 catch (Exception ex)
                 {
-                    failedCount++;
+                    failures.Add($"{originalFileName}: {ex.Message}");
                     Log.Error(ex, $"Failed to import {originalFileName}");
 
                     if (targetFilePath != null)
@@ -325,14 +279,15 @@ namespace ScreenLoop.Backend.Media
                 totalFiles = selectedFiles.Length,
                 currentFileIndex = selectedFiles.Length,
                 status = importedCount > 0 ? "done" : "error",
-                message = $"Completed: {importedCount} successful, {failedCount} failed"
+                // It replaces the error of the file itself, so it has to say what went wrong.
+                message = string.Join("; ", failures.Take(3).Prepend($"Completed: {importedCount} successful, {failures.Count} failed"))
             });
 
             // Reload content list to include newly imported files
             await SettingsService.LoadContentFromFolderIntoState();
 
             // No need for completion modal since progress cards show completion status
-            Log.Information($"Import process completed: {importedCount} successful, {failedCount} failed");
+            Log.Information($"Import process completed: {importedCount} successful, {failures.Count} failed");
         }
     }
 }

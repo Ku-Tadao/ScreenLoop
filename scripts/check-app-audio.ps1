@@ -75,6 +75,8 @@ Expect("an app that is back gets its source again", true, AppAudioResolver.Shoul
 Expect("a source that has not hooked yet is left alone", true, AppAudioResolver.ShouldCapture(true, null, hooked: false, hasWindow: true));
 Expect("a source by pid stays while its process runs", true, AppAudioResolver.ShouldCapture(true, true, hooked: false, hasWindow: false));
 Expect("a source by pid goes with its process", false, AppAudioResolver.ShouldCapture(true, false, hooked: false, hasWindow: true));
+Expect("the first copy of an app keeps its name", true, AppAudioResolver.FirstFree("a", _ => false) == "a");
+Expect("a third copy skips the names in use", true, AppAudioResolver.FirstFree("a", n => n is "a" or "a #2") == "a #3");
 Expect("a running pid alone never brings a source back", false, AppAudioResolver.ShouldCapture(false, true, hooked: false, hasWindow: true));
 
 var filter = new LogRepeatFilter();

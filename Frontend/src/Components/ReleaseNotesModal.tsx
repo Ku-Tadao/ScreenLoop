@@ -241,6 +241,9 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
       })
     : releaseNotes;
 
+  // Without any notes there is nothing to tell whether a newer version exists.
+  const isUpToDate = validFilterVersion !== null && releaseNotes.length > 0;
+
   const handleOpenGithubReleases = () => {
     sendMessageToBackend('OpenInBrowser', {
       Url: `${GITHUB_REPO_URL}/releases`,
@@ -252,7 +255,7 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
       <style dangerouslySetInnerHTML={{ __html: contentStyles }} />
 
       {/* Header */}
-      <div className="modal-header flex items-start justify-between gap-4 border-b pb-4">
+      <div className="modal-header sticky -top-7 z-10 -mx-7 -mt-7 flex items-start justify-between gap-4 border-b bg-screen-surface px-7 pb-4 pt-7">
         <div className="min-w-0">
           <h2 id="modal-title">What's New</h2>
           <p className="text-sm text-screen-muted mt-0.5">
@@ -273,10 +276,10 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
         ) : filteredNotes.length === 0 ? (
           <div className="py-14 text-center">
             <h3 className="font-semibold">
-              {validFilterVersion ? 'No newer releases' : 'No release notes available'}
+              {isUpToDate ? 'No newer releases' : 'No release notes available'}
             </h3>
             <p className="mt-1 text-sm text-screen-muted">
-              {validFilterVersion
+              {isUpToDate
                 ? 'This is the latest version of ScreenLoop.'
                 : 'ScreenLoop could not load them from GitHub.'}
             </p>
@@ -312,11 +315,11 @@ export default function ReleaseNotesModal({ onClose, filterVersion }: ReleaseNot
       </div>
 
       {/* Footer */}
-      {!isLoading && filteredNotes.length > 0 && (
+      {!isLoading && (
         <div className="mt-6 pt-4 border-t border-base-400 flex items-center justify-between gap-3">
           <span className="text-xs text-screen-muted">
-            Showing {filteredNotes.length} release
-            {filteredNotes.length === 1 ? '' : 's'}
+            {filteredNotes.length > 0 &&
+              `Showing ${filteredNotes.length} release${filteredNotes.length === 1 ? '' : 's'}`}
           </span>
           <Button variant="primary" size="sm" onClick={handleOpenGithubReleases}>
             <GithubIcon size={14} />

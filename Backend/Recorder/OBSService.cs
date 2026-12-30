@@ -50,9 +50,13 @@ namespace ScreenLoop.Backend.Recorder
         // OBS output resources
         private static RecordingOutput? _output;
         private static ReplayBuffer? _bufferOutput;
+        private static string _bufferFolder = ""; // where _bufferOutput writes
+        private static long _bufferBytesPerSecond; // of video, 0 when it depends on the picture
+        private static long _bufferMaxBytes;
 
         // OBS source resources
         private static MonitorCapture? _displaySource;
+        private static string? _capturedDisplayId;
         private static readonly List<AudioInputCapture> _micSources = [];
         private static readonly List<AudioOutputCapture> _desktopSources = [];
 
@@ -83,9 +87,12 @@ namespace ScreenLoop.Backend.Recorder
         // OBS encoder resources
         private static VideoEncoder? _videoEncoder;
         private static readonly List<AudioEncoder> _audioEncoders = [];
+        private const int AudioBitrateKbps = 128; // per track
 
         // Recording/output state
         private static bool _isStoppingOrStopped = false;
+        private static bool _isRetry; // the last start was one by RetryAlwaysOnRecording
+        private static int _retryScheduled;
         private static uint _currentBaseWidth;
         private static uint _currentBaseHeight;
 
@@ -94,6 +101,9 @@ namespace ScreenLoop.Backend.Recorder
 
         // Signal connection for replay buffer saved event
         private static SignalConnection? _replaySavedConnection;
+        // An output also stops by itself, see RecoverStoppedOutput
+        private static SignalConnection? _bufferStopConnection;
+        private static SignalConnection? _recordingStopConnection;
 
         // Threading primitives
         private static readonly SemaphoreSlim _stopRecordingSemaphore = new SemaphoreSlim(1, 1);
@@ -106,7 +116,28 @@ namespace ScreenLoop.Backend.Recorder
                 SingleWriter = false
             });
 
+        private static int _replaySaves;
+
+        /// <summary>
+        /// A start, stop or replay save is in progress, or the metadata of a saved replay is still being
+        /// written. Closing the app now could lose that recording.
+        /// </summary>
+        public static bool IsBusy => Volatile.Read(ref _replaySaves) > 0 || _stopRecordingSemaphore.CurrentCount == 0;
+
         public static async Task<bool> SaveReplayBuffer()
+        {
+            Interlocked.Increment(ref _replaySaves);
+            try
+            {
+                return await SaveReplayBufferAndMetadata();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _replaySaves);
+            }
+        }
+
+        private static async Task<bool> SaveReplayBufferAndMetadata()
         {
             // Saving restarts the buffer, so it must not overlap a stop (which releases the buffer)
             // or another save (which would only hold the moment since the first one).
@@ -138,11 +169,13 @@ namespace ScreenLoop.Backend.Recorder
 
             // Create metadata for the buffer recording
             await ContentService.CreateMetadataFile(savedPath, Content.ContentType.Buffer, game, audioTrackNames: recording?.AudioTrackNames);
-            await ContentService.CreateThumbnail(savedPath, Content.ContentType.Buffer);
-            await ContentService.CreateWaveformFile(savedPath, Content.ContentType.Buffer);
+            await ContentService.CreateThumbnailAndWaveform(savedPath, Content.ContentType.Buffer);
 
             // Reload content list to include the new buffer file
             await SettingsService.LoadContentFromFolderIntoState(true);
+
+            // Always-on recording may not stop for weeks, so don't leave this to the end of a recording.
+            await StorageService.EnsureStorageBelowLimit();
 
             Log.Information("Replay buffer save process completed successfully");
             return true;
@@ -158,8 +191,31 @@ namespace ScreenLoop.Backend.Recorder
                 return null;
             }
 
+            // OBS stops and drops the footage when it can't write the file, so check that first.
+            try
+            {
+                Directory.CreateDirectory(_bufferFolder);
+                File.Create(Path.Combine(_bufferFolder, Path.GetRandomFileName()), 1, FileOptions.DeleteOnClose).Dispose();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log.Error(ex, "Cannot write to the replay folder");
+                _ = ShowModal("Replay not saved", "ScreenLoop can't write to your recordings folder. Your footage is still in the buffer: check that the drive is connected, then save again.", "error");
+                return null;
+            }
+
+            var recorded = DateTime.Now - (AppState.Instance.Recording?.BufferStartTime ?? AppState.Instance.Recording?.StartTime ?? DateTime.Now);
+            long needed = Math.Min(_bufferBytesPerSecond * (long)recorded.TotalSeconds, _bufferMaxBytes);
+            if (StorageService.GetFreeBytes(_bufferFolder) is { } free && free < needed)
+            {
+                Log.Error($"Not enough space for the replay: {needed} bytes needed, {free} free");
+                _ = ShowModal("Replay not saved", $"This replay needs {needed / 1048576} MB, but your recordings drive has only {free / 1048576} MB left. Your footage is still in the buffer: free up space, then save again.", "error");
+                return null;
+            }
+
             Log.Information("Attempting to save replay buffer...");
             _replaySaved = false;
+            string? previousPath = _bufferOutput.GetLastReplayPath();
 
             try
             {
@@ -171,18 +227,28 @@ namespace ScreenLoop.Backend.Recorder
                 return null;
             }
 
-            // Wait for the save callback to complete (up to 5 seconds)
+            // A long buffer on a slow drive takes a while. OBS signals only a save that worked; one that
+            // failed is recognised by OBS having finished with a new path but no signal.
             Log.Information("Waiting for replay buffer saved callback...");
-            int attempts = 0;
-            while (!_replaySaved && attempts < 50)
+            var timeout = Stopwatch.StartNew();
+            while (!_replaySaved && _bufferOutput.IsActive && timeout.Elapsed < TimeSpan.FromMinutes(2))
             {
+                bool finished = _bufferOutput.GetLastReplayPath() is { Length: > 0 } path && path != previousPath;
                 await Task.Delay(100);
-                attempts++;
+                if (finished) break;
             }
 
             if (!_replaySaved)
             {
-                Log.Warning("Replay buffer may not have saved correctly");
+                Log.Error("OBS could not save the replay buffer");
+                _ = ShowModal("Replay not saved", "The replay could not be written to your recordings folder. Check that the drive is connected and has free space.", "error");
+                if (!_bufferOutput.IsActive)
+                {
+                    // OBS stopped the buffer without clearing it, and would mix the old footage into the
+                    // next replay. Only a normal stop clears it, so start it once more for that.
+                    _bufferOutput.Start();
+                    await ResetReplayBuffer();
+                }
                 return null;
             }
 
@@ -233,10 +299,11 @@ namespace ScreenLoop.Backend.Recorder
             {
                 string error = _bufferOutput.LastError ?? "Unknown error";
                 Log.Error($"Failed to restart replay buffer after reset: {error}");
-                _ = ShowModal("Replay buffer failed", "The replay buffer could not be restarted after saving. Stop and start recording to use it again.", "error");
+                _ = Task.Run(RecoverStoppedOutput);
             }
             else
             {
+                AppState.Instance.UpdateBufferStartTime(DateTime.Now);
                 Log.Information("Replay buffer restarted successfully");
             }
         }
@@ -268,11 +335,10 @@ namespace ScreenLoop.Backend.Recorder
 
         public static async Task InitializeAsync()
         {
-            // Detect GPU vendor early in initialization
-            DetectGpuVendor();
-
             if (IsInitialized)
                 return;
+
+            await Program.GpuDetected; // the first recording picks its encoder options by it
 
             try
             {
@@ -499,31 +565,59 @@ namespace ScreenLoop.Backend.Recorder
                 .Fps(customFps ?? 60));
         }
 
-        public static bool StartRecording(string name = "Manual Recording", string exePath = "Unknown", int? pid = null)
+        public static bool StartRecording(string name = "Manual Recording", string exePath = "Unknown", int? pid = null, bool isRetry = false)
         {
+            bool started = false;
             // Held for the whole start: a second start, a stop or a save must not see half-created outputs.
             _stopRecordingSemaphore.Wait();
             try
             {
-                return StartRecordingLocked(name, exePath, pid);
+                _isRetry = isRetry;
+                started = StartRecordingLocked(name, exePath, pid);
             }
             catch (Exception ex)
             {
                 // Callers run this in the background, where an exception would vanish and leave the scene capturing.
                 Log.Error(ex, "Failed to start recording");
-                _ = ex is DirectoryNotFoundException
-                    ? ShowModal("Recordings folder unavailable", StorageService.FolderUnavailableMessage, "error")
-                    : ShowModal("Recording failed", "Failed to start recording. Check the log for more details.", "error");
+                if (ex is IOException or UnauthorizedAccessException)
+                    ReportFailure("Recordings folder unavailable", StorageService.FolderUnavailableMessage);
+                else
+                    ReportFailure("Recording failed", "Failed to start recording. Check the log for more details.");
                 AppState.Instance.PreRecording = null;
                 DisposeOutput();
                 DisposeSources();
                 DisposeEncoders();
-                return false;
             }
             finally
             {
                 _stopRecordingSemaphore.Release();
             }
+            if (!started) _ = RetryAlwaysOnRecording();
+            return started;
+        }
+
+        /// <summary>
+        /// Always-on recording may run unattended for weeks, so a start that fails (a graphics driver
+        /// update, an encoder in use, a drive that is asleep) is tried again until it works.
+        /// </summary>
+        private static async Task RetryAlwaysOnRecording()
+        {
+            if (!Settings.Instance.AlwaysRecord || AppState.Instance.Recording != null || Interlocked.Exchange(ref _retryScheduled, 1) == 1) return;
+            await Task.Delay(TimeSpan.FromSeconds(30));
+            _retryScheduled = 0;
+
+            if (!Settings.Instance.AlwaysRecord || !IsInitialized || AppState.Instance.Recording != null) return;
+            Log.Information("Always Record is enabled; trying to start again");
+            StartRecording(isRetry: true);
+        }
+
+        /// <summary>Tells the user that recording failed. Retries can go on for hours, so those fail in silence.</summary>
+        private static void ReportFailure(string title, string description)
+        {
+            if (_isRetry) return;
+            if (Settings.Instance.AlwaysRecord) description += " ScreenLoop keeps trying in the background.";
+            Task.Run(() => ShowModal(title, description, "error"));
+            Task.Run(() => PlaySound("error", 500));
         }
 
         private static bool StartRecordingLocked(string name, string exePath, int? pid)
@@ -565,23 +659,32 @@ namespace ScreenLoop.Backend.Recorder
             Log.Information("Created recording scene");
 
             Log.Information("Recording started - using display capture");
-            AddMonitorCapture();
+            AddMonitorCapture(warn: !_isRetry);
 
             // Set scene as program output
             Obs.SetOutputSource(_mainScene);
 
-            // Create video encoder. The codec can still be unset if encoder enumeration
-            // failed or the saved codec was dropped, so fall back instead of crashing.
-            Codec? codec = Settings.Instance.Codec ?? SelectDefaultCodec(Settings.Instance.Encoder, AppState.Instance.Codecs);
+            // OBS offers only the encoders that worked when it loaded, so the saved one is missing after a
+            // graphics card swap or while its driver isn't ready. Record with another one until it is back.
+            var codecs = AppState.Instance.Codecs;
+            Codec? saved = Settings.Instance.Codec;
+            Codec? codec = codecs.Find(c => c.InternalEncoderId == saved?.InternalEncoderId) ?? SelectDefaultCodec(Settings.Instance.Encoder, codecs);
             if (codec == null)
             {
                 Log.Error("No video encoder is available. Aborting recording start.");
-                _ = ShowModal("Recording failed", "No video encoder is available. Please restart ScreenLoop.", "error");
+                ReportFailure("Recording failed", "No video encoder is available. Please restart ScreenLoop.");
                 AppState.Instance.PreRecording = null;
                 DisposeSources();
                 return false;
             }
-            Settings.Instance.Codec = codec;
+            if (saved == null)
+                Settings.Instance.Codec = codec;
+            else if (saved.InternalEncoderId != codec.InternalEncoderId)
+            {
+                Log.Warning($"Encoder {saved.InternalEncoderId} is not available, using {codec.InternalEncoderId}");
+                if (!_isRetry)
+                    _ = ShowModal("Encoder not available", $"{saved.FriendlyName} isn't available right now, so ScreenLoop records with {codec.FriendlyName}. Restart ScreenLoop to try again, or choose another codec in Settings.", "warning");
+            }
 
             string encoderId = codec.InternalEncoderId;
             Log.Information($"Using encoder: {codec.FriendlyName} ({encoderId})");
@@ -590,10 +693,12 @@ namespace ScreenLoop.Backend.Recorder
             videoEncoderSettings.Set("preset", "Quality");
             videoEncoderSettings.Set("profile", "high");
             videoEncoderSettings.Set("use_bufsize", true);
-            videoEncoderSettings.Set("rate_control", Settings.Instance.RateControl);
+            // CQP exists only on graphics cards; matters when this is a replacement for a missing one.
+            string rateControl = Settings.Instance.RateControl == "CQP" && !codec.IsHardwareEncoder ? "CRF" : Settings.Instance.RateControl;
+            videoEncoderSettings.Set("rate_control", rateControl);
             videoEncoderSettings.Set("keyint_sec", 1);
 
-            switch (Settings.Instance.RateControl)
+            switch (rateControl)
             {
                 case "CBR":
                     int targetBitrateKbps = Settings.Instance.Bitrate;
@@ -778,7 +883,7 @@ namespace ScreenLoop.Backend.Recorder
                 // Tracks still waiting for an app get no name; they are named when an app takes them.
                 if (t == 0 || t - 1 < allAudioSources.Count)
                     actualAudioTrackNames.Add(encoderName);
-                var audioEncoder = AudioEncoder.CreateAac(encoderName, 128, t);
+                var audioEncoder = AudioEncoder.CreateAac(encoderName, AudioBitrateKbps, t);
                 _audioEncoders.Add(audioEncoder);
             }
 
@@ -812,8 +917,15 @@ namespace ScreenLoop.Backend.Recorder
             {
                 uint bufferTracksMask = trackCount == 0 ? 0u : (1u << trackCount) - 1u;
 
-                _bufferOutput = new ReplayBuffer("replay_buffer_output", Settings.Instance.ReplayBufferDuration, Settings.Instance.ReplayBufferMaxSize);
+                // The size setting is worked out from the video bitrate, but OBS counts sound too: without
+                // room for it, many apps playing at once would shorten the replay. Silence takes none.
+                int duration = Settings.Instance.ReplayBufferDuration;
+                _bufferBytesPerSecond = Settings.Instance.RateControl == "CBR" ? Settings.Instance.Bitrate * 125L : 0;
+                _bufferMaxBytes = Math.Min(_bufferBytesPerSecond * duration, Settings.Instance.ReplayBufferMaxSize * 1048576L);
+                int audioMb = (int)((long)_audioEncoders.Count * AudioBitrateKbps * duration / 8000);
+                _bufferOutput = new ReplayBuffer("replay_buffer_output", duration, Settings.Instance.ReplayBufferMaxSize + audioMb);
                 _bufferOutput.SetDirectory(bufferDir);
+                _bufferFolder = bufferDir;
                 _bufferOutput.SetFilenameFormat("%CCYY-%MM-%DD_%hh-%mm-%ss");
                 _bufferOutput.Update(s => s.Set("extension", "mp4").Set("tracks", (long)bufferTracksMask));
 
@@ -826,6 +938,7 @@ namespace ScreenLoop.Backend.Recorder
 
                 // Connect signal handler for replay saved
                 _replaySavedConnection = _bufferOutput!.ConnectSignal(OutputSignal.Saved, OnReplaySaved);
+                _bufferStopConnection = _bufferOutput.ConnectSignal(OutputSignal.Stop, OnOutputStopped);
             }
 
             if (isSessionMode || isHybridMode)
@@ -847,6 +960,7 @@ namespace ScreenLoop.Backend.Recorder
                     _output = new RecordingOutput("simple_output", videoOutputPath, "mp4");
                 }
                 _output.Update(s => s.Set("tracks", (long)recordTracksMask));
+                _recordingStopConnection = _output.ConnectSignal(OutputSignal.Stop, OnOutputStopped);
 
                 // Set encoders
                 _output.WithVideoEncoder(_videoEncoder);
@@ -863,10 +977,9 @@ namespace ScreenLoop.Backend.Recorder
             {
                 if (!_output.Start())
                 {
-                    string error = _output.LastError ?? "Unknown error";
+                    string error = _output.LastError ?? "Failed to start recording. Check the log for more details.";
                     Log.Error($"Failed to start recording: {error}");
-                    Task.Run(() => ShowModal("Recording failed", "Failed to start recording. Check the log for more details.", "error"));
-                    Task.Run(() => PlaySound("error", 500));
+                    ReportFailure("Recording failed", error);
                     AppState.Instance.PreRecording = null;
                     _ = Task.Run(StopRecording);
                     return false;
@@ -884,10 +997,9 @@ namespace ScreenLoop.Backend.Recorder
             {
                 if (!_bufferOutput.Start())
                 {
-                    string error = _bufferOutput.LastError ?? "Unknown error";
+                    string error = _bufferOutput.LastError ?? "Failed to start replay buffer. Check the log for more details.";
                     Log.Error($"Failed to start replay buffer: {error}");
-                    Task.Run(() => ShowModal("Replay buffer failed", "Failed to start replay buffer. Check the log for more details.", "error"));
-                    Task.Run(() => PlaySound("error", 500));
+                    ReportFailure("Replay buffer failed", error);
                     AppState.Instance.PreRecording = null;
                     _ = Task.Run(StopRecording);
                     return false;
@@ -943,16 +1055,19 @@ namespace ScreenLoop.Backend.Recorder
                 RefreshAppSources();
 
                 var livePids = _appSources.Values.Where(c => c.Source != null && c.App.Pid != null).Select(c => (c.App.Pid!.Value, c.App.Exe)).ToList();
-                foreach (var app in AppAudioService.FindNewApps(_appSources.Keys, livePids))
+                foreach (var found in AppAudioService.FindNewApps(_appSources.Keys, livePids))
                 {
                     try
                     {
+                        // A second running copy of an app captured by pid gets a source and track of its own.
+                        string key = AppAudioResolver.FirstFree(found.Key, k => _appSources.TryGetValue(k, out var c) && c.Source != null);
+                        var app = found with { Key = key };
+
                         // An app captured by pid restarted: capture its new process and keep its track.
-                        if (_appSources.TryGetValue(app.Key, out var existing))
+                        if (_appSources.TryGetValue(key, out var existing))
                         {
                             existing.App = app;
-                            if (existing.Source == null) StartAppSource(existing);
-                            else SetAppTarget(existing.Source, app);
+                            StartAppSource(existing);
                             Log.Information($"Per-app audio: {app.Name} restarted, capturing its process {app.Pid}");
                             continue;
                         }
@@ -965,7 +1080,8 @@ namespace ScreenLoop.Backend.Recorder
                             var names = new List<string>(_audioTrackNames);
                             if (_nextAppTrack < MaxAudioTracks - 1)
                             {
-                                names.Add(names.Contains(app.Name, StringComparer.OrdinalIgnoreCase) ? $"{app.Name} ({app.Exe})" : app.Name);
+                                bool Taken(string name) => names.Contains(name, StringComparer.OrdinalIgnoreCase);
+                                names.Add(AppAudioResolver.FirstFree(key == found.Key && Taken(app.Name) ? $"{app.Name} ({app.Exe})" : app.Name, Taken));
                                 _nextAppTrack++;
                             }
                             else if (names.Count < MaxAudioTracks)
@@ -973,6 +1089,9 @@ namespace ScreenLoop.Backend.Recorder
                                 names.Add(OtherAppsTrackName);
                             }
                             track = $"track {names.Count} ({names[^1]})";
+                            // OBS writes the encoder's name into the file when it saves, so a video that
+                            // lost its metadata still knows which app is on which track.
+                            _audioEncoders[names.Count - 1].Name = names[^1];
 
                             // A new list every time: metadata writers may be reading the old one.
                             _audioTrackNames = names;
@@ -991,7 +1110,7 @@ namespace ScreenLoop.Backend.Recorder
                     }
                     catch (Exception ex)
                     {
-                        Log.Warning($"Per-app audio: failed to capture {app.Exe}: {ex.Message}");
+                        Log.Warning($"Per-app audio: failed to capture {found.Exe}: {ex.Message}");
                     }
                 }
             }
@@ -1115,7 +1234,41 @@ namespace ScreenLoop.Backend.Recorder
         [DllImport("obs")]
         private static extern void bfree(nint memory);
 
-        public static void AddMonitorCapture()
+        /// <summary>
+        /// Points a running recording at the display it should capture now: the selected one, or the
+        /// first one while that is disconnected. OBS itself picks up a display that comes back.
+        /// </summary>
+        public static async Task RefreshMonitorCapture()
+        {
+            await _stopRecordingSemaphore.WaitAsync();
+            try
+            {
+                var displays = AppState.Instance.Displays;
+                if (_displaySource == null || displays.Count == 0) return; // not recording, or every display is asleep
+                if (displays[FindSelectedDisplay() ?? 0].DeviceId == _capturedDisplayId) return;
+
+                DisposeDisplaySource();
+                AddMonitorCapture();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to switch the display capture");
+            }
+            finally
+            {
+                _stopRecordingSemaphore.Release();
+            }
+        }
+
+        /// <summary>Index of the selected display, or null when none is selected or it is disconnected.</summary>
+        private static int? FindSelectedDisplay()
+        {
+            string? selected = Settings.Instance.SelectedDisplay?.DeviceId;
+            int index = selected == null ? -1 : AppState.Instance.Displays.FindIndex(d => d.DeviceId == selected);
+            return index < 0 ? null : index;
+        }
+
+        private static void AddMonitorCapture(bool warn = true)
         {
             if (_mainScene == null)
             {
@@ -1123,25 +1276,12 @@ namespace ScreenLoop.Backend.Recorder
                 return;
             }
 
-            int monitorIndex = 0;
+            int? selectedIndex = FindSelectedDisplay();
+            if (selectedIndex == null && Settings.Instance.SelectedDisplay != null && warn)
+                _ = MessageService.ShowModal("Display recording", "Could not find selected display. Defaulting to first automatically detected display.", "warning");
 
-            if (Settings.Instance.SelectedDisplay != null)
-            {
-                int? foundIndex = AppState.Instance.Displays
-                    .Select((d, i) => new { Display = d, Index = i })
-                    .Where(x => x.Display.DeviceId == Settings.Instance.SelectedDisplay?.DeviceId)
-                    .Select(x => (int?)x.Index)
-                    .FirstOrDefault();
-
-                if (foundIndex.HasValue)
-                {
-                    monitorIndex = foundIndex.Value;
-                }
-                else
-                {
-                    _ = MessageService.ShowModal("Display recording", $"Could not find selected display. Defaulting to first automatically detected display.", "warning");
-                }
-            }
+            int monitorIndex = selectedIndex ?? 0;
+            _capturedDisplayId = AppState.Instance.Displays.ElementAtOrDefault(monitorIndex)?.DeviceId;
 
             var captureMethod = Settings.Instance.DisplayCaptureMethod switch
             {
@@ -1152,6 +1292,9 @@ namespace ScreenLoop.Backend.Recorder
 
             _displaySource = MonitorCapture.FromMonitor(monitorIndex, "display")
                 .SetCaptureMethod(captureMethod);
+            // By ID as well: the list behind the index can be a moment old while a display connects or disconnects.
+            if (_capturedDisplayId != null)
+                _displaySource.Update(s => s.Set("monitor_id", _capturedDisplayId));
 
             // Add to scene (display is behind game capture in layer order)
             _displayItem = _mainScene.AddSource(_displaySource);
@@ -1167,228 +1310,159 @@ namespace ScreenLoop.Backend.Recorder
             await _stopRecordingSemaphore.WaitAsync();
             try
             {
-                // Check if already stopping or stopped
-                if (_isStoppingOrStopped)
-                {
-                    Log.Information("StopRecording called but already stopping or stopped.");
-                    return;
-                }
-
-                // Mark as stopping to prevent concurrent stop attempts
-                _isStoppingOrStopped = true;
-
-                GeneralUtils.SetProcessPriority(ProcessPriorityClass.Normal);
-
-                RecordingPreviewService.OnRecordingStopped();
-
-                // What is running, not the current setting: the mode can be changed during a recording.
-                bool isReplayBufferMode = _bufferOutput != null && _output == null;
-                bool isHybridMode = _bufferOutput != null && _output != null;
-
-                if (isReplayBufferMode && _bufferOutput != null)
-                {
-                    // Stop replay buffer
-                    Log.Information("Stopping replay buffer...");
-                    bool successfullyStopped = _bufferOutput.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                    if (successfullyStopped)
-                    {
-                        Log.Information("Replay buffer stopped.");
-                        // Small delay just to be sure
-                        Thread.Sleep(200);
-                    }
-                    else
-                    {
-                        Log.Warning("Replay buffer did not stop within timeout. Forcing stop.");
-                        _bufferOutput.ForceStop();
-                        Thread.Sleep(500); // Brief wait after force stop
-                    }
-
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-
-                    NotifyIconService.SetNotifyIconStatus(NotifyIconState.Idle);
-
-                    Log.Information("Replay buffer stopped and disposed.");
-
-                    // Reload content list
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else if (!isReplayBufferMode && !isHybridMode && _output != null)
-                {
-                    // Stop standard recording
-                    if (AppState.Instance.Recording != null)
-                        AppState.Instance.UpdateRecordingEndTime(DateTime.Now);
-
-                    Log.Information("Stopping recording...");
-                    bool successfullyStopped = _output.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                    if (successfullyStopped)
-                    {
-                        Log.Information("Recording stopped.");
-                        // Small delay just to be sure
-                        Thread.Sleep(200);
-                    }
-                    else
-                    {
-                        Log.Warning("Recording did not stop within timeout. Forcing stop.");
-                        _output.ForceStop();
-                        Thread.Sleep(500); // Brief wait after force stop
-                    }
-
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-
-                    NotifyIconService.SetNotifyIconStatus(NotifyIconState.Idle);
-
-                    Log.Information("Recording stopped and disposed.");
-
-                    // Might be null or empty if the recording failed to start
-                    if (AppState.Instance.Recording != null && AppState.Instance.Recording.FilePath != null)
-                    {
-                        // Check if we should discard the session due to no manual bookmarks
-                        bool hasManualBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
-                        if (Settings.Instance.DiscardSessionsWithoutBookmarks && !hasManualBookmarks)
-                        {
-                            Log.Information("Discarding session recording without manual bookmarks");
-                            try
-                            {
-                                if (File.Exists(AppState.Instance.Recording.FilePath))
-                                {
-                                    File.Delete(AppState.Instance.Recording.FilePath);
-                                    Log.Information($"Deleted video file: {AppState.Instance.Recording.FilePath}");
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Warning($"Failed to delete discarded session file: {ex.Message}");
-                            }
-                        }
-                        else
-                        {
-                            // Ensure file is fully written to disk/network before thumbnail generation
-                            await EnsureFileReady(AppState.Instance.Recording.FilePath!);
-
-                            await ContentService.CreateMetadataFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, AppState.Instance.Recording.Game, AppState.Instance.Recording.Bookmarks, audioTrackNames: AppState.Instance.Recording.AudioTrackNames);
-                            await ContentService.CreateThumbnail(AppState.Instance.Recording.FilePath!, Content.ContentType.Session);
-                            await ContentService.CreateWaveformFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session);
-
-                            Log.Information($"Recording details:");
-                            Log.Information($"Start Time: {AppState.Instance.Recording.StartTime}");
-                            Log.Information($"End Time: {AppState.Instance.Recording.EndTime}");
-                            Log.Information($"Duration: {AppState.Instance.Recording.Duration}");
-                            Log.Information($"File Path: {AppState.Instance.Recording.FilePath}");
-                        }
-                    }
-
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else if (isHybridMode)
-                {
-                    if (AppState.Instance.Recording != null)
-                        AppState.Instance.UpdateRecordingEndTime(DateTime.Now);
-
-                    // Stop replay buffer first if running
-                    if (_bufferOutput != null)
-                    {
-                        Log.Information("Hybrid: Stopping replay buffer...");
-                        bool successfullyStopped = _bufferOutput.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                        if (successfullyStopped)
-                        {
-                            Log.Information("Hybrid: Replay buffer stopped.");
-                            // Small delay just to be sure
-                            Thread.Sleep(200);
-                        }
-                        else
-                        {
-                            Log.Warning("Hybrid: Replay buffer did not stop within timeout. Forcing stop.");
-                            _bufferOutput.ForceStop();
-                            Thread.Sleep(500);
-                        }
-                    }
-
-                    // Stop session recording
-                    if (_output != null)
-                    {
-                        Log.Information("Hybrid: Stopping recording...");
-                        bool successfullyStopped = _output.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                        if (successfullyStopped)
-                        {
-                            Log.Information("Hybrid: Recording stopped.");
-                            // Small delay just to be sure
-                            Thread.Sleep(200);
-                        }
-                        else
-                        {
-                            Log.Warning("Hybrid: Recording did not stop within timeout. Forcing stop.");
-                            _output.ForceStop();
-                            Thread.Sleep(500);
-                        }
-                    }
-
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-
-                    NotifyIconService.SetNotifyIconStatus(NotifyIconState.Idle);
-
-                    Log.Information("Hybrid: All outputs stopped and disposed.");
-
-                    if (AppState.Instance.Recording != null && AppState.Instance.Recording.FilePath != null)
-                    {
-                        // Check if we should discard the session due to no manual bookmarks
-                        bool hasManualBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
-                        if (Settings.Instance.DiscardSessionsWithoutBookmarks && !hasManualBookmarks)
-                        {
-                            Log.Information("Hybrid: Discarding session recording without manual bookmarks");
-                            try
-                            {
-                                if (File.Exists(AppState.Instance.Recording.FilePath))
-                                {
-                                    File.Delete(AppState.Instance.Recording.FilePath);
-                                    Log.Information($"Deleted video file: {AppState.Instance.Recording.FilePath}");
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Warning($"Failed to delete discarded session file: {ex.Message}");
-                            }
-                        }
-                        else
-                        {
-                            // Ensure file is fully written to disk/network before thumbnail generation
-                            await EnsureFileReady(AppState.Instance.Recording.FilePath!);
-
-                            await ContentService.CreateMetadataFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, AppState.Instance.Recording.Game, AppState.Instance.Recording.Bookmarks, audioTrackNames: AppState.Instance.Recording.AudioTrackNames);
-                            await ContentService.CreateThumbnail(AppState.Instance.Recording.FilePath!, Content.ContentType.Session);
-                            await ContentService.CreateWaveformFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session);
-                        }
-                    }
-
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else
-                {
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-                    AppState.Instance.Recording = null;
-                    AppState.Instance.PreRecording = null;
-                }
-
-                await StorageService.EnsureStorageBelowLimit();
-
-                // Reset the recording and pre-recording
-                AppState.Instance.Recording = null;
-                AppState.Instance.PreRecording = null;
+                await StopRecordingLocked();
             }
             finally
             {
                 _stopRecordingSemaphore.Release();
+            }
+        }
+
+        private static async Task StopRecordingLocked()
+        {
+            // Check if already stopping or stopped
+            if (_isStoppingOrStopped)
+            {
+                Log.Information("StopRecording called but already stopping or stopped.");
+                return;
+            }
+
+            // Mark as stopping to prevent concurrent stop attempts
+            _isStoppingOrStopped = true;
+
+            try
+            {
+                GeneralUtils.SetProcessPriority(ProcessPriorityClass.Normal);
+
+                RecordingPreviewService.OnRecordingStopped();
+
+                if (_output != null)
+                    AppState.Instance.UpdateRecordingEndTime(DateTime.Now);
+
+                // What is running, not the current setting: the mode can be changed during a recording.
+                bool wasRunning = _bufferOutput != null || _output != null;
+                StopOutput(_bufferOutput, "Replay buffer");
+                StopOutput(_output, "Recording");
+
+                DisposeOutput();
+                DisposeSources();
+                DisposeEncoders();
+
+                if (wasRunning)
+                {
+                    NotifyIconService.SetNotifyIconStatus(NotifyIconState.Idle);
+                    Log.Information("All outputs stopped and disposed.");
+
+                    // Null when the recording failed to start; without a path for the replay buffer alone
+                    if (AppState.Instance.Recording is { FilePath: not null } recording)
+                        await FinishSessionFile(recording, recording.FilePath);
+
+                    await SettingsService.LoadContentFromFolderIntoState(false);
+                }
+
+                await StorageService.EnsureStorageBelowLimit();
+            }
+            catch (Exception ex)
+            {
+                // Callers run this in the background, where an exception would vanish.
+                Log.Error(ex, "Failed to finish stopping the recording");
+            }
+            finally
+            {
+                // Always: otherwise the app keeps showing a recording that is over and can't be stopped.
+                AppState.Instance.Recording = null;
+                AppState.Instance.PreRecording = null;
+            }
+        }
+
+        private static void StopOutput(Output? output, string name)
+        {
+            if (output == null) return;
+
+            Log.Information($"Stopping {name}...");
+            if (output.Stop(waitForCompletion: true, timeoutMs: 30000))
+            {
+                Log.Information($"{name} stopped.");
+                // Small delay just to be sure
+                Thread.Sleep(200);
+            }
+            else
+            {
+                Log.Warning($"{name} did not stop within timeout. Forcing stop.");
+                output.ForceStop();
+                Thread.Sleep(500); // Brief wait after force stop
+            }
+        }
+
+        /// <summary>Adds the metadata, thumbnail and waveform of a session file, or deletes it when the settings say so.</summary>
+        private static async Task FinishSessionFile(Recording recording, string filePath)
+        {
+            // Check if we should discard the session due to no manual bookmarks
+            bool hasManualBookmarks = recording.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
+            if (Settings.Instance.DiscardSessionsWithoutBookmarks && !hasManualBookmarks)
+            {
+                Log.Information("Discarding session recording without manual bookmarks");
+                try
+                {
+                    if (File.Exists(filePath))
+                    {
+                        File.Delete(filePath);
+                        Log.Information($"Deleted video file: {filePath}");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to delete discarded session file: {ex.Message}");
+                }
+                return;
+            }
+
+            // Ensure file is fully written to disk/network before thumbnail generation
+            await EnsureFileReady(filePath);
+
+            await ContentService.CreateMetadataFile(filePath, Content.ContentType.Session, recording.Game, recording.Bookmarks, audioTrackNames: recording.AudioTrackNames);
+            await ContentService.CreateThumbnailAndWaveform(filePath, Content.ContentType.Session);
+
+            Log.Information($"Session {filePath}: {recording.StartTime} to {recording.EndTime} ({recording.Duration})");
+        }
+
+        // Called on an OBS thread, which must not wait for a stop in progress.
+        private static void OnOutputStopped(nint calldata) => _ = Task.Run(RecoverStoppedOutput);
+
+        /// <summary>
+        /// OBS stops an output by itself when the encoder fails (a graphics driver update or reset) or the
+        /// file can't be written. The app went on showing a recording while nothing was recorded: finish
+        /// what there is and start again.
+        /// </summary>
+        private static async Task RecoverStoppedOutput()
+        {
+            // The signal comes just before the output counts as stopped. It also comes for our own stops:
+            // those hold the semaphore, and afterwards the output runs again or the recording is over.
+            await Task.Delay(1000);
+
+            Recording? recording;
+            await _stopRecordingSemaphore.WaitAsync();
+            try
+            {
+                recording = AppState.Instance.Recording;
+                if (_isStoppingOrStopped || recording == null || (_bufferOutput?.IsActive != false && _output?.IsActive != false))
+                    return;
+
+                Log.Error($"OBS stopped recording by itself: {_bufferOutput?.LastError ?? _output?.LastError ?? "no reason given"}");
+                await StopRecordingLocked();
+            }
+            finally
+            {
+                _stopRecordingSemaphore.Release();
+            }
+
+            // One that fails right away would only fail again.
+            if (DateTime.Now - recording.StartTime > TimeSpan.FromMinutes(1))
+                StartRecording(recording.Game, recording.ExePath ?? "Unknown", recording.Pid);
+            else
+            {
+                ReportFailure("Recording stopped", "The recorder stopped unexpectedly. Check that the recordings drive has free space, then start recording again.");
+                await RetryAlwaysOnRecording();
             }
         }
 
@@ -1496,7 +1570,7 @@ namespace ScreenLoop.Backend.Recorder
             _appSources.Clear();
         }
 
-        public static void DisposeDisplaySource()
+        private static void DisposeDisplaySource()
         {
             if (_displayItem != null)
             {
@@ -1548,6 +1622,10 @@ namespace ScreenLoop.Backend.Recorder
             // The signal handler belongs to the output, so disconnect before releasing it.
             _replaySavedConnection?.Dispose();
             _replaySavedConnection = null;
+            _bufferStopConnection?.Dispose();
+            _bufferStopConnection = null;
+            _recordingStopConnection?.Dispose();
+            _recordingStopConnection = null;
             _output?.Dispose();
             _output = null;
             _bufferOutput?.Dispose();
@@ -1582,7 +1660,16 @@ namespace ScreenLoop.Backend.Recorder
         public static bool IsOBSInstalled()
         {
             string dllPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "obs.dll");
-            return File.Exists(dllPath);
+            return File.Exists(dllPath) && !File.Exists(ExtractingMarkerPath);
+        }
+
+        // Exists while OBS is being extracted, and stays when that was cut off: some files are missing then.
+        private static string ExtractingMarkerPath => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "obs.extracting");
+
+        private static async Task<string> HashFileAsync(string path)
+        {
+            await using var file = File.OpenRead(path);
+            return Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file));
         }
 
         public static async Task CheckIfExistsOrDownloadAsync(bool isUpdate = false)
@@ -1644,6 +1731,26 @@ namespace ScreenLoop.Backend.Recorder
                 Log.Information($"Using latest stable OBS version: {versionToDownload?.Version}");
             }
 
+            // The hash of the file itself: the stored one says nothing about a file damaged or cut off since.
+            string? zipHash = File.Exists(zipPath) ? await HashFileAsync(zipPath) : null;
+
+            if (versionToDownload == null)
+            {
+                // Offline. An app update removes OBS from the app folder, but the last verified download is still here.
+                if (IsOBSInstalled())
+                {
+                    Log.Information("OBS is installed; its pending update waits until the version list can be reached");
+                    return;
+                }
+                if (zipHash != null && File.Exists(localHashPath) &&
+                    zipHash.Equals((await File.ReadAllTextAsync(localHashPath)).Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    Log.Information("No OBS version list; using the obs.zip downloaded earlier");
+                    ExtractOBS(zipPath, currentDirectory);
+                    return;
+                }
+            }
+
             // Download the selected or latest version
             if (versionToDownload != null)
             {
@@ -1656,19 +1763,10 @@ namespace ScreenLoop.Backend.Recorder
                     httpClient.DefaultRequestHeaders.Add("User-Agent", "ScreenLoop");
 
                     // Check if we already have the file with the correct hash
-                    if (!isUpdate && File.Exists(zipPath) && File.Exists(localHashPath))
+                    if (string.Equals(zipHash, remoteHash, StringComparison.OrdinalIgnoreCase))
                     {
-                        string localHash = await File.ReadAllTextAsync(localHashPath);
-                        if (localHash == remoteHash)
-                        {
-                            Log.Information("Found existing obs.zip with matching hash. Skipping download.");
-                            needsDownload = false;
-                        }
-                        else
-                        {
-                            Log.Information("Found existing obs.zip but hash doesn't match. Downloading new version.");
-                            needsDownload = true;
-                        }
+                        Log.Information("Found existing obs.zip with matching hash. Skipping download.");
+                        needsDownload = false;
                     }
 
                     // If this is an update or we need to download, proceed with download
@@ -1676,13 +1774,17 @@ namespace ScreenLoop.Backend.Recorder
                     {
                         Log.Information($"Downloading OBS version {versionToDownload.Version}");
 
+                        // Under another name until it is complete and verified, so a download that is cut off
+                        // doesn't cost the working obs.zip.
+                        string downloadPath = zipPath + ".download";
+
                         // Download with progress reporting
                         using var downloadResponse = await httpClient.GetAsync(actualDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
                         downloadResponse.EnsureSuccessStatusCode();
 
                         var totalBytes = downloadResponse.Content.Headers.ContentLength ?? -1L;
                         using var contentStream = await downloadResponse.Content.ReadAsStreamAsync();
-                        using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
+                        using var fileStream = new FileStream(downloadPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
 
                         var buffer = new byte[8192];
                         long totalBytesRead = 0;
@@ -1707,16 +1809,12 @@ namespace ScreenLoop.Backend.Recorder
                         }
 
                         await fileStream.DisposeAsync();
-                        await using (var downloaded = File.OpenRead(zipPath))
+                        if (!remoteHash.Equals(await HashFileAsync(downloadPath), StringComparison.OrdinalIgnoreCase))
                         {
-                            string actualHash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(downloaded));
-                            if (!actualHash.Equals(remoteHash, StringComparison.OrdinalIgnoreCase))
-                            {
-                                downloaded.Close();
-                                File.Delete(zipPath);
-                                throw new InvalidDataException("The OBS download does not match its published checksum.");
-                            }
+                            File.Delete(downloadPath);
+                            throw new InvalidDataException("The OBS download does not match its published checksum.");
                         }
+                        File.Move(downloadPath, zipPath, overwrite: true);
 
                         // Save the hash for future reference
                         await File.WriteAllTextAsync(localHashPath, remoteHash);
@@ -1746,7 +1844,7 @@ namespace ScreenLoop.Backend.Recorder
 
                 try
                 {
-                    ZipFile.ExtractToDirectory(zipPath, currentDirectory, true);
+                    ExtractOBS(zipPath, currentDirectory);
 
                     if (Settings.Instance.PendingOBSUpdate)
                     {
@@ -1771,6 +1869,13 @@ namespace ScreenLoop.Backend.Recorder
             Log.Error(message);
             await ShowModal("OBS Runtime Unavailable", message, "error");
             AppState.Instance.HasLoadedObs = false;
+        }
+
+        private static void ExtractOBS(string zipPath, string directory)
+        {
+            File.WriteAllText(ExtractingMarkerPath, "");
+            ZipFile.ExtractToDirectory(zipPath, directory, true);
+            File.Delete(ExtractingMarkerPath);
         }
 
         public static void PlaySound(string resourceName, int delay = 0)

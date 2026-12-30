@@ -3,6 +3,7 @@ import { BookmarkType, Content } from '../Models/types';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import { formatCreatedAt, formatDuration, openFileLocation } from '../Utils/FileUtils';
 import { thumbnailUrl } from '../Utils/MediaUrls';
+import { moveInMenu } from '../Utils/moveInMenu';
 import {
   FolderOpen,
   PenLine,
@@ -33,9 +34,12 @@ interface ContentCardProps {
   cacheFolder: string;
   compression?: CompressionProgress;
   showNewBadge: boolean;
-  onClick: (video: Content, ctrlKey: boolean) => void;
-  isSelected: boolean;
-  isSelectionMode: boolean;
+  /** From useLocalHour, so the date label and the New badge stay right. */
+  now: number;
+  onOpen: (video: Content) => void;
+  /** Leave out where cards cannot be selected. */
+  onSelect?: (video: Content, isRange: boolean) => void;
+  isSelected?: boolean;
 }
 
 // Cached across cards: every card reads this during render, so parsing localStorage
@@ -86,9 +90,10 @@ export default memo(function ContentCard({
   cacheFolder,
   compression,
   showNewBadge,
-  onClick,
-  isSelected,
-  isSelectionMode,
+  now,
+  onOpen,
+  onSelect,
+  isSelected = false,
 }: ContentCardProps) {
   const { type, fileName, title, game, isFavorite } = content;
   const { openModal, closeModal } = useModal();
@@ -131,11 +136,17 @@ export default memo(function ContentCard({
 
   return (
     <div
-      className={`media-card w-full min-w-0 ${isSelected ? 'is-selected' : ''} ${isCompressing ? 'cursor-default opacity-75' : 'cursor-pointer'} ${isSelectionMode ? 'select-none' : ''}`}
-      onClick={({ ctrlKey }) => {
+      className={`media-card w-full min-w-0 ${isSelected && !isCompressing ? 'is-selected' : ''} ${isCompressing ? 'cursor-default opacity-75' : 'cursor-pointer'}`}
+      onClick={({ ctrlKey, shiftKey, currentTarget }) => {
         if (isCompressing) return;
-        if (!isSelectionMode && !ctrlKey) markAsViewed(fileName);
-        onClick(content, ctrlKey);
+        // Read from the grid and not from a prop: a prop would render every card again when the
+        // first one is selected.
+        if (onSelect && (ctrlKey || shiftKey || currentTarget.closest('[data-selecting]'))) {
+          onSelect(content, shiftKey);
+          return;
+        }
+        markAsViewed(fileName);
+        onOpen(content);
       }}
     >
       <figure className="relative flex aspect-video items-center justify-center bg-base-100">
@@ -188,17 +199,21 @@ export default memo(function ContentCard({
             <Star size={16} fill={isFavorite ? 'currentColor' : 'none'} />
           </button>
         )}
-        {isSelectionMode && (
-          <input
-            type="checkbox"
-            className="checkbox checkbox-primary checkbox-sm pointer-events-none absolute left-2 top-2 [&:not(:checked)]:bg-black/60"
-            checked={isSelected}
-            aria-label={`Select ${displayName}`}
-            readOnly
-          />
+        {onSelect && !isCompressing && (
+          <label className="media-select" onClick={(e) => e.stopPropagation()}>
+            <input
+              type="checkbox"
+              className="checkbox checkbox-primary checkbox-sm [&:not(:checked)]:bg-black/60"
+              checked={isSelected}
+              aria-label={`Select ${displayName}`}
+              onChange={({ nativeEvent }) =>
+                onSelect(content, nativeEvent instanceof MouseEvent && nativeEvent.shiftKey)
+              }
+            />
+          </label>
         )}
-        {showNewBadge && type !== 'Clip' && !isSelectionMode && isUnseen(content) && (
-          <span className="absolute left-2 top-2 rounded bg-primary px-1.5 py-0.5 text-[11px] font-semibold text-primary-content">
+        {showNewBadge && type !== 'Clip' && isUnseen(content) && (
+          <span className="media-new absolute left-2 top-2 rounded bg-primary px-1.5 py-0.5 text-[11px] font-semibold text-primary-content">
             New
           </span>
         )}
@@ -223,7 +238,7 @@ export default memo(function ContentCard({
         )}
       </figure>
 
-      <div className="flex flex-col gap-0.5 py-2.5 pl-4 pr-2">
+      <div className="media-info flex flex-col gap-0.5 py-2.5 pl-4 pr-2">
         <div className="flex h-8 items-center gap-2">
           {renameValue !== null ? (
             <input
@@ -255,7 +270,7 @@ export default memo(function ContentCard({
               </button>
             </h2>
           )}
-          <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+          <div className="shrink-0" onClick={(e) => e.stopPropagation()} onKeyDown={moveInMenu}>
             <button
               type="button"
               className="flex h-8 w-8 items-center justify-center rounded-lg text-screen-muted transition-colors hover:bg-white/10 hover:text-base-content disabled:opacity-50"
@@ -353,7 +368,7 @@ export default memo(function ContentCard({
           </div>
         </div>
         <p className="flex min-w-0 gap-1.5 pr-2 text-xs tabular-nums text-screen-muted">
-          <span className="shrink-0">{formatCreatedAt(content.createdAt)}</span>
+          <span className="shrink-0">{formatCreatedAt(content.createdAt, new Date(now))}</span>
           <span aria-hidden="true">·</span>
           <span className="shrink-0">{content.fileSize}</span>
           {title && title !== game && game && (

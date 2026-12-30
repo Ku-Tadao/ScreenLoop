@@ -143,6 +143,17 @@ namespace ScreenLoop.Backend.Media
         }
 
         /// <summary>
+        /// Starts ffmpeg below normal priority: an AV1 encode uses every core, and the game and the
+        /// recording go first.
+        /// </summary>
+        private static void StartInBackground(Process process)
+        {
+            process.Start();
+            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { } // Already finished
+        }
+
+        /// <summary>
         /// Runs ffmpeg with progress tracking and callbacks
         /// </summary>
         public static async Task RunWithProgress(
@@ -219,7 +230,7 @@ namespace ScreenLoop.Backend.Media
 
                 try
                 {
-                    process.Start();
+                    StartInBackground(process);
                     Log.Information($"[Process {processId}] FFmpeg process started (PID: {process.Id})");
 
                     // Notify caller that process has started (for tracking)
@@ -288,7 +299,7 @@ namespace ScreenLoop.Backend.Media
                     process.OutputDataReceived += (sender, e) => { };
                     process.ErrorDataReceived += (sender, e) => { };
 
-                    process.Start();
+                    StartInBackground(process);
                     process.StandardInput.Close();
 
                     // Begin async reading to prevent buffer deadlock
@@ -358,12 +369,15 @@ namespace ScreenLoop.Backend.Media
 
             using (var ffmpegProcess = new Process { StartInfo = processInfo })
             {
-                ffmpegProcess.Start();
+                StartInBackground(ffmpegProcess);
 
                 // Read streams concurrently to prevent deadlocks from full buffers, using BaseStream for raw binary
                 using var cts = new CancellationTokenSource(timeout);
-                var stdoutTask = readOutput(ffmpegProcess.StandardOutput.BaseStream, cts.Token);
-                var stderrTask = ffmpegProcess.StandardError.ReadToEndAsync(cts.Token);
+                // Disposing the process leaves the pipes it handed out open
+                using var stdout = ffmpegProcess.StandardOutput;
+                using var stderr = ffmpegProcess.StandardError;
+                var stdoutTask = readOutput(stdout.BaseStream, cts.Token);
+                var stderrTask = stderr.ReadToEndAsync(cts.Token);
 
                 try
                 {
@@ -411,12 +425,13 @@ namespace ScreenLoop.Backend.Media
             };
 
             using var process = new Process { StartInfo = processStartInfo };
-            process.Start();
+            StartInBackground(process);
 
             using var cts = new CancellationTokenSource(MetadataTimeout);
+            using var stderr = process.StandardError;
             try
             {
-                string output = await process.StandardError.ReadToEndAsync(cts.Token);
+                string output = await stderr.ReadToEndAsync(cts.Token);
                 await process.WaitForExitAsync(cts.Token);
                 return output;
             }

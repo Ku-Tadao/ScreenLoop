@@ -105,7 +105,11 @@ export default function DropdownSelect({
   const onMenuKeyDown = (event: React.KeyboardEvent) => {
     const focused = optionRefs.current.findIndex((option) => option === document.activeElement);
     let next = -1;
-    if (event.key === 'Escape') {
+    if (event.key === 'Tab') {
+      // The browser moves on from the trigger, so Shift+Tab does not stop there with an open menu.
+      close();
+      return;
+    } else if (event.key === 'Escape') {
       close();
     } else if (event.key === 'ArrowDown') {
       next = (focused + 1) % optionCount;

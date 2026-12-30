@@ -1,4 +1,5 @@
 using ScreenLoop.Backend.App;
+using ScreenLoop.Backend.Recorder;
 using ScreenLoop.Backend.Services;
 using ScreenLoop.Backend.Shared;
 using ScreenLoop.Backend.Windows.Audio;
@@ -349,9 +350,10 @@ namespace ScreenLoop.Backend.Core.Models
 
         private void OnAudioDevicesChanged()
         {
-            // The meter polls the default endpoint continuously, so drop its cached
-            // device immediately rather than waiting out the debounce below.
+            // The meter and the app scan poll their devices continuously, so drop the cached
+            // ones immediately rather than waiting out the debounce below.
             AudioDeviceService.InvalidateDefaultOutputCache();
+            AppAudioService.InvalidateDevices();
 
             _audioDeviceDebounceTimer?.Dispose();
             _audioDeviceDebounceTimer = new System.Threading.Timer(
@@ -417,6 +419,7 @@ namespace ScreenLoop.Backend.Core.Models
             if (hasChanged)
             {
                 SendToFrontend("Display change detected");
+                _ = OBSService.RefreshMonitorCapture();
             }
         }
 
@@ -426,6 +429,15 @@ namespace ScreenLoop.Backend.Core.Models
             {
                 _recording.EndTime = endTime;
                 SendToFrontend("State update: Recording end time");
+            }
+        }
+
+        public void UpdateBufferStartTime(DateTime startTime)
+        {
+            if (_recording != null)
+            {
+                _recording.BufferStartTime = startTime;
+                SendToFrontend("State update: Replay buffer start time");
             }
         }
 

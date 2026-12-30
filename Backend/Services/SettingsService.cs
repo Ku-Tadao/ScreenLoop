@@ -17,6 +17,8 @@ namespace ScreenLoop.Backend.Services
     {
         public static readonly string SettingsFilePath = PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ScreenLoop", "settings.json"));
         private static readonly object SaveLock = new();
+        /// <summary>What to tell the user when the settings file could not be read at startup.</summary>
+        public static string? LoadProblem { get; set; }
 
         public static void SaveSettings()
         {
@@ -64,7 +66,9 @@ namespace ScreenLoop.Backend.Services
                     return false;
                 }
 
-                var json = File.ReadAllText(SettingsFilePath);
+                var json = SettingsFile.Read(SettingsFilePath, out string? problem);
+                LoadProblem = problem;
+                if (json == null) return false;
 
                 var options = new JsonSerializerOptions
                 {
@@ -184,7 +188,9 @@ namespace ScreenLoop.Backend.Services
                     }
                 }
 
-                Settings.Instance.RunOnStartup = StartupService.GetStartupStatus();
+                // When on, Program repairs the startup entry and then reads back whether that worked.
+                if (!Settings.Instance.RunOnStartup)
+                    Settings.Instance.RunOnStartup = StartupService.GetStartupStatus();
                 Settings.Instance.RecordingMode = RecordingMode.Buffer;
                 if (Settings.Instance.AudioOutputMode != AudioOutputMode.PerApp)
                     Settings.Instance.AudioOutputMode = AudioOutputMode.All;
@@ -200,12 +206,6 @@ namespace ScreenLoop.Backend.Services
                 Settings.Instance.DiscardSessionsWithoutBookmarks = false;
                 Settings.Instance.Keybindings.RemoveAll(k => k.Action == KeybindAction.CreateBookmark);
 
-                AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
-                if (AppState.Instance.GpuVendor == GeneralUtils.GpuVendor.Nvidia)
-                {
-                    AppState.Instance.CudaComputeCapability = GeneralUtils.DetectCudaComputeCapability();
-                }
-
                 Log.Information("Settings loaded from {0}", SettingsFilePath);
 
                 // Program saves right after this; saving is refused until it has the loaded settings.
@@ -215,10 +215,7 @@ namespace ScreenLoop.Backend.Services
             catch (Exception ex)
             {
                 Settings.Instance._isBulkUpdating = false;
-                Log.Error(ex, "Failed to load settings; starting with defaults. The unreadable file is kept as settings.json.corrupt");
-                // The defaults are saved over the file next, which would destroy the user's settings.
-                try { File.Copy(SettingsFilePath, SettingsFilePath + ".corrupt", overwrite: true); }
-                catch (Exception copyEx) { Log.Error(copyEx, "Could not keep a copy of the unreadable settings"); }
+                Log.Error(ex, "Failed to load settings; starting with defaults");
                 return false;
             }
         }
@@ -676,12 +673,7 @@ namespace ScreenLoop.Backend.Services
                 Log.Information($"SelectedDisplay changed from '{settings.SelectedDisplay}' to '{updatedSettings.SelectedDisplay}'");
                 settings.SelectedDisplay = updatedSettings.SelectedDisplay;
 
-                // Update display source if we have a recording
-                if (AppState.Instance.Recording != null)
-                {
-                    OBSService.DisposeDisplaySource();
-                    OBSService.AddMonitorCapture();
-                }
+                _ = OBSService.RefreshMonitorCapture();
                 hasChanges = true;
             }
 
@@ -743,6 +735,7 @@ namespace ScreenLoop.Backend.Services
             {
                 Log.Information($"RunOnStartup changed from '{settings.RunOnStartup}' to '{updatedSettings.RunOnStartup}'");
                 settings.RunOnStartup = updatedSettings.RunOnStartup;
+                StartupService.SetStartupStatus(settings.RunOnStartup);
                 hasChanges = true;
             }
 
@@ -920,7 +913,9 @@ namespace ScreenLoop.Backend.Services
 
                             if (metadata == null || !File.Exists(metadata.FilePath))
                             {
-                                Log.Warning($"Invalid or missing metadata for file: {serializedMetadataFilePath}");
+                                Log.Warning(metadata == null
+                                    ? $"No details in {serializedMetadataFilePath}"
+                                    : $"Not in the library: {metadata.FilePath} is missing, its details are in {serializedMetadataFilePath}");
                                 continue;
                             }
 

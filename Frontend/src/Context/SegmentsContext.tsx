@@ -20,6 +20,25 @@ interface SegmentsContextType {
   clearAllSegments: () => void;
 }
 
+/**
+ * The audio settings to export a segment with. The export mixes the separate tracks and never uses
+ * the Full Mix, so a segment set to the Full Mix would come out silent. The mix is the sum of those
+ * tracks: ask for all of them, or for the untouched default audio when the volume is 100%.
+ */
+export const exportAudio = ({
+  mutedAudioTracks: muted,
+  audioTrackVolumes: volumes,
+}: Pick<Segment, 'mutedAudioTracks' | 'audioTrackVolumes'>): Pick<
+  Segment,
+  'mutedAudioTracks' | 'audioTrackVolumes'
+> => {
+  if (!muted || muted.includes(0)) return { mutedAudioTracks: muted, audioTrackVolumes: volumes };
+  const level = volumes?.[0] ?? 1;
+  return level === 1
+    ? {}
+    : { audioTrackVolumes: Object.fromEntries(muted.map((index) => [index, level])) };
+};
+
 const SegmentsContext = createContext<SegmentsContextType | undefined>(undefined);
 
 export const SegmentsProvider = ({ children }: { children: ReactNode }) => {

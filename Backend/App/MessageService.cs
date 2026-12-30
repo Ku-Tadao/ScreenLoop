@@ -9,6 +9,7 @@ using ScreenLoop.Backend.Core.Models;
 using ScreenLoop.Backend.Media;
 using ScreenLoop.Backend.Utils;
 using ScreenLoop.Backend.Recorder;
+using ScreenLoop.Backend.Windows.Input;
 using ScreenLoop.Backend.Windows.Storage;
 
 namespace ScreenLoop.Backend.App
@@ -140,7 +141,10 @@ namespace ScreenLoop.Backend.App
                         case "OpenFileLocation":
                             root.TryGetProperty("Parameters", out JsonElement openFileLocationParameterElement);
                             openFileLocationParameterElement.TryGetProperty("FilePath", out JsonElement filePathElement);
-                            Process.Start("explorer.exe", $"/select,\"{filePathElement.ToString().Replace("/", "\\")}\"");
+                            if (File.Exists(filePathElement.ToString()))
+                                Process.Start("explorer.exe", $"/select,\"{filePathElement.ToString().Replace("/", "\\")}\"");
+                            else
+                                Log.Warning($"File not found to show in its folder: {filePathElement}");
                             break;
                         case "CopyFileToClipboard":
                             root.TryGetProperty("Parameters", out JsonElement copyFileParams);
@@ -268,6 +272,12 @@ namespace ScreenLoop.Backend.App
                                 await ShowModal("Local server unavailable", Api.ContentServer.StartupError, "error");
                             }
 
+                            if (SettingsService.LoadProblem != null)
+                            {
+                                await ShowModal("Settings problem", SettingsService.LoadProblem, "warning");
+                                SettingsService.LoadProblem = null; // once, not on every reload of the page
+                            }
+
                             if (!Program.FoldersReady.IsCompleted)
                             {
                                 await ShowModal("Recordings folder unavailable", StorageService.FolderUnavailableMessage, "error");
@@ -334,6 +344,9 @@ namespace ScreenLoop.Backend.App
                                     await PresetsService.ApplyVideoPreset(videoPreset);
                                 }
                             }
+                            break;
+                        case "SuspendHotkeys":
+                            KeybindCaptureService.SetSuspended(root.GetProperty("Parameters").GetProperty("suspended").GetBoolean());
                             break;
                         case "ApplyClipPreset":
                             if (root.TryGetProperty("Parameters", out var clipPresetParams) &&
@@ -772,6 +785,7 @@ namespace ScreenLoop.Backend.App
             {
                 Interlocked.CompareExchange(ref activeWebSocket, null, webSocket);
                 webSocket.Dispose();
+                KeybindCaptureService.SetSuspended(false); // the page is gone and can't do it any more
                 Log.Information("WebSocket connection closed.");
             }
         }

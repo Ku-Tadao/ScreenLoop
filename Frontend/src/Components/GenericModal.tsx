@@ -55,6 +55,7 @@ export default function GenericModal({ title, subtitle, description, type, onClo
         {subtitle && <p className="mt-3 text-sm text-screen-muted">{subtitle}</p>}
         <Button
           variant="ghost"
+          size="sm"
           icon
           className="absolute right-4 top-4 z-10"
           onClick={onClose}

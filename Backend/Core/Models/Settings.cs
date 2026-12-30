@@ -3,7 +3,6 @@ using ScreenLoop.Backend.Services;
 using ScreenLoop.Backend.Utils;
 using ScreenLoop.Backend.Windows.Display;
 using Serilog;
-using System.Runtime.Serialization;
 using System.Text.Json.Serialization;
 
 namespace ScreenLoop.Backend.Core.Models
@@ -115,6 +114,8 @@ namespace ScreenLoop.Backend.Core.Models
             _isBulkUpdating = false;
             Log.Information("End bulk update");
             SendToFrontend("End bulk update");
+            // State changes that happened meanwhile, such as a started recording, were held back too.
+            _ = MessageService.SendStateToFrontend("End bulk update");
             SettingsService.SaveSettings();
         }
 
@@ -184,7 +185,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _frameRate;
             set
             {
-                _frameRate = value;
+                _frameRate = Math.Clamp(value, 1, 500);
             }
         }
 
@@ -214,7 +215,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _crfValue;
             set
             {
-                _crfValue = value;
+                _crfValue = Math.Clamp(value, 0, 63);
             }
         }
 
@@ -224,7 +225,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _cqLevel;
             set
             {
-                _cqLevel = value;
+                _cqLevel = Math.Clamp(value, 0, 63);
             }
         }
 
@@ -234,7 +235,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _bitrate;
             set
             {
-                _bitrate = NormalizeBitrateKbps(value);
+                _bitrate = Math.Max(100, NormalizeBitrateKbps(value));
             }
         }
 
@@ -245,7 +246,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _minBitrate;
             set
             {
-                _minBitrate = NormalizeBitrateKbps(value);
+                _minBitrate = Math.Max(100, NormalizeBitrateKbps(value));
             }
         }
 
@@ -256,7 +257,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _maxBitrate;
             set
             {
-                _maxBitrate = NormalizeBitrateKbps(value);
+                _maxBitrate = Math.Max(100, NormalizeBitrateKbps(value));
             }
         }
 
@@ -378,7 +379,6 @@ namespace ScreenLoop.Backend.Core.Models
             }
         }
 
-        // Declared before RunOnStartup so it loads first: the startup setter reads it.
         [JsonPropertyName("runAsAdmin")]
         public bool RunAsAdmin
         {
@@ -386,18 +386,13 @@ namespace ScreenLoop.Backend.Core.Models
             set => _runAsAdmin = value;
         }
 
+        // Only the value: every settings update builds a second Settings object, so a setter that
+        // wrote the startup entry would do so each time.
         [JsonPropertyName("runOnStartup")]
         public bool RunOnStartup
         {
             get => _runOnStartup;
-            set
-            {
-                if (_runOnStartup != value)
-                {
-                    _runOnStartup = value;
-                    StartupService.SetStartupStatus(value);
-                }
-            }
+            set => _runOnStartup = value;
         }
 
         [JsonPropertyName("alwaysRecord")]
@@ -484,10 +479,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _replayBufferDuration;
             set
             {
-                if (_replayBufferDuration != value)
-                {
-                    _replayBufferDuration = value;
-                }
+                _replayBufferDuration = Math.Clamp(value, 5, 86400);
             }
         }
 
@@ -497,10 +489,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _replayBufferMaxSize;
             set
             {
-                if (_replayBufferMaxSize != value)
-                {
-                    _replayBufferMaxSize = value;
-                }
+                _replayBufferMaxSize = Math.Clamp(value, 1, 1_000_000);
             }
         }
 
@@ -562,10 +551,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _clipQualityCpu;
             set
             {
-                if (_clipQualityCpu != value)
-                {
-                    _clipQualityCpu = value;
-                }
+                _clipQualityCpu = Math.Clamp(value, 0, 63);
             }
         }
 
@@ -575,10 +561,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _clipQualityGpu;
             set
             {
-                if (_clipQualityGpu != value)
-                {
-                    _clipQualityGpu = value;
-                }
+                _clipQualityGpu = Math.Clamp(value, 0, 63);
             }
         }
 
@@ -625,10 +608,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _clipFps;
             set
             {
-                if (_clipFps != value)
-                {
-                    _clipFps = value;
-                }
+                _clipFps = Math.Clamp(value, 0, 500);
             }
         }
 
@@ -690,10 +670,7 @@ namespace ScreenLoop.Backend.Core.Models
             get => _soundEffectsVolume;
             set
             {
-                if (_soundEffectsVolume != value)
-                {
-                    _soundEffectsVolume = value;
-                }
+                _soundEffectsVolume = Math.Clamp(value, 0f, 1f);
             }
         }
 
@@ -955,56 +932,6 @@ namespace ScreenLoop.Backend.Core.Models
         }
     }
 
-    // Enum definitions with JSON converters
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum ThemeType
-    {
-        [EnumMember(Value = "night")]
-        Night,
-        [EnumMember(Value = "dark")]
-        Dark
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum EncoderType
-    {
-        [EnumMember(Value = "gpu")]
-        GPU,
-        [EnumMember(Value = "cpu")]
-        CPU
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum CodecType
-    {
-        [EnumMember(Value = "h264")]
-        H264,
-        [EnumMember(Value = "h265")]
-        H265
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum PresetType
-    {
-        [EnumMember(Value = "fast")]
-        Fast,
-        [EnumMember(Value = "medium")]
-        Medium,
-        [EnumMember(Value = "slow")]
-        Slow
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum ProfileType
-    {
-        [EnumMember(Value = "baseline")]
-        Baseline,
-        [EnumMember(Value = "main")]
-        Main,
-        [EnumMember(Value = "high")]
-        High
-    }
-
     // (State class moved to AppState.cs as AppState)
     internal class PreRecording
     {
@@ -1032,6 +959,10 @@ namespace ScreenLoop.Backend.Core.Models
 
         [JsonPropertyName("endTime")]
         public DateTime? EndTime { get; set; } // Nullable in case recording is ongoing
+
+        /// <summary>When the last save emptied the replay buffer. Null while it still holds everything since StartTime.</summary>
+        [JsonPropertyName("bufferStartTime")]
+        public DateTime? BufferStartTime { get; set; }
 
         private string? _filePath;
         [JsonPropertyName("filePath")]

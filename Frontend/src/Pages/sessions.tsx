@@ -14,7 +14,7 @@ export default function Sessions() {
       contentTypes={SESSION_TYPES}
       sectionId="sessions"
       title="Sessions"
-      emptyHint="Full recordings appear here when a capture ends."
+      emptyHint="Videos you import and older full recordings appear here."
       Icon={Play}
       progressCard={
         recording?.endTime != null && <ContentCardSkeleton label="Finishing recording" />

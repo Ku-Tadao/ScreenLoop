@@ -310,6 +310,7 @@ h3 {
 }
 .capture-status {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 8px;
   color: var(--color-screen-muted);
@@ -463,6 +464,36 @@ h3 {
 .media-card figure {
   overflow: hidden;
   border-radius: 13px 13px 0 0;
+}
+/* Cards out of view are not laid out or painted. Both halves have a known height without their
+   contents, so the scrollbar and a restored scroll position stay exact. */
+.library-grid :is(figure, .media-info) {
+  content-visibility: auto;
+}
+.library-grid .media-info {
+  contain-intrinsic-height: 50px;
+}
+.library-grid .media-card {
+  user-select: none;
+}
+/* The padding makes the whole corner clickable, so a near miss does not open the clip. */
+.media-select {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  padding: 8px 12px 12px 8px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms;
+}
+.media-card:is(:hover, :focus-within, .is-selected) .media-select,
+[data-selecting] .media-select {
+  opacity: 1;
+}
+.media-card:is(:hover, :focus-within) .media-select ~ .media-new,
+[data-selecting] .media-new {
+  visibility: hidden;
 }
 .media-badge {
   padding: 2px 6px;
@@ -980,6 +1011,28 @@ h3 {
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   text-align: center;
+}
+/* Takes only the room the bar has left, so it never pushes a button to the next row */
+.ed-time {
+  flex: 1 1 0;
+  container-type: inline-size;
+  text-align: right;
+  color: var(--color-screen-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@container (width < 120px) {
+  .ed-time span {
+    display: none;
+  }
+}
+.popover-menu.ed-mixer {
+  width: 288px;
+  max-height: 45vh;
+  padding: 8px 10px;
+  overflow-y: auto;
 }
 /* Timeline: bookmark lane on top, time ruler below it, then the track. */
 .ed-ruler-step {

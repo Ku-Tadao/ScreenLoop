@@ -41,6 +41,8 @@ namespace ScreenLoop.Backend.App
                 _formatter.Format(logEvent, sw);
                 var text = sw.ToString();
 
+                // Another program can hold the file while it is trimmed, so that it could not be reopened.
+                if (!_stream.CanWrite) Open();
                 _writer.Write(text);
                 _writer.Flush();
                 _bytesWritten += Encoding.UTF8.GetByteCount(text);
@@ -75,6 +77,8 @@ namespace ScreenLoop.Backend.App
             finally
             {
                 Open();
+                // Trimming failed: try again after some more output, not on every line.
+                if (_bytesWritten >= _maxBytes) _bytesWritten = _trimTargetBytes;
             }
         }
 

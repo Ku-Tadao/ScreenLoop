@@ -123,8 +123,8 @@ const MenuRow: React.FC<RowProps> = ({
     <div
       ref={rowRef}
       className={`flex items-center justify-between bg-base-200 rounded-lg py-2 px-3 border border-base-400 transition-opacity ${
-        isDragging ? 'opacity-30' : 'opacity-100'
-      } ${item.visible || isSettings ? '' : 'opacity-60'}`}
+        isDragging ? 'opacity-30' : item.visible || isSettings ? '' : 'opacity-60'
+      }`}
     >
       <div className="flex items-center gap-3 min-w-0">
         <button

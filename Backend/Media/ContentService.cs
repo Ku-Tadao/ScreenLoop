@@ -170,6 +170,45 @@ namespace ScreenLoop.Backend.Media
             }
         }
 
+        /// <summary>
+        /// The names of the audio tracks, which turn on the per-track mix in the player, or null for a
+        /// video with fewer than two. OBS stores them where ffmpeg does not look, so the MP4 is read
+        /// first; ffmpeg only fills in the tracks without a name.
+        /// </summary>
+        public static async Task<List<string>?> ReadAudioTrackNames(string filePath)
+        {
+            var names = await Mp4BoxReader.ReadAudioTrackNamesAsync(filePath);
+            if (names == null) return null;
+
+            if (names.Exists(string.IsNullOrWhiteSpace))
+            {
+                try
+                {
+                    var ffmpegNames = FFmpegService.ExtractAudioTrackNames(await FFmpegService.GetMetadata(filePath)) ?? [];
+                    for (int t = 0; t < Math.Min(ffmpegNames.Count, names.Count); t++)
+                    {
+                        if (string.IsNullOrWhiteSpace(names[t])) names[t] = ffmpegNames[t];
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"FFmpeg track-name fallback failed for {filePath}: {ex.Message}");
+                }
+            }
+
+            var result = names.Select((name, t) => string.IsNullOrWhiteSpace(name) ? $"Track {t + 1}" : name).ToList();
+            Log.Information($"Detected {result.Count} audio tracks in {filePath}: {string.Join(", ", result)}");
+            return result;
+        }
+
+        /// <summary>
+        /// Both at the same time: starting ffmpeg can take a second while the virus scanner reads it,
+        /// longer than the work itself.
+        /// </summary>
+        public static Task CreateThumbnailAndWaveform(string filePath, Content.ContentType type) => Task.WhenAll(
+            Task.Run(() => CreateThumbnail(filePath, type)), // Starting a process blocks its thread.
+            CreateWaveformFile(filePath, type));
+
         public static async Task CreateThumbnail(string filePath, Content.ContentType type)
         {
             try

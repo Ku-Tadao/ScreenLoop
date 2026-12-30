@@ -108,6 +108,14 @@ namespace ScreenLoop.Backend.Windows.Audio
                 ? running && alive // never resumes by pid alone: Windows reuses pids. Resolve finds the new process.
                 : hooked || hasWindow;
 
+        /// <summary>The name itself, or when taken the first free of "name #2", "name #3", ...</summary>
+        public static string FirstFree(string name, Func<string, bool> taken)
+        {
+            string free = name;
+            for (int n = 2; taken(free); n++) free = $"{name} #{n}";
+            return free;
+        }
+
         // The processes whose source would record this process's sound: itself and its parent.
         private static IEnumerable<int> Recorded(int pid, IReadOnlyDictionary<int, (int Parent, string Exe)> procs) =>
             Chain(pid, procs).Take(2);

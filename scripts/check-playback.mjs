@@ -32,6 +32,7 @@ async function mount({ delayedSupport = false } = {}) {
   const sources = [];
   const decoders = [];
   const contexts = [];
+  const ranges = [];
   const react = {
     useRef(value) {
       const i = cursor++;
@@ -163,6 +164,7 @@ async function mount({ delayedSupport = false } = {}) {
     async fetch(url, options) {
       if (pendingFetch && options.headers.Range !== "bytes=0-1")
         await pendingFetch.promise;
+      ranges.push(options.headers.Range);
       return {
         ok: true,
         status: 206,
@@ -226,6 +228,7 @@ async function mount({ delayedSupport = false } = {}) {
     sources,
     decoders,
     contexts,
+    ranges,
     resume,
     support,
     settle,
@@ -254,6 +257,12 @@ player.video.paused = false;
 player.emit("playing");
 await player.settle();
 assert.ok(player.sources.length > 0, "playing schedules audio");
+// Both fake tracks lie in the same six bytes, as the tracks of a recording are interleaved.
+assert.equal(
+  player.ranges.filter((range) => range === "bytes=0-5").length,
+  1,
+  "bytes shared by the tracks are read once",
+);
 for (const event of ["pause", "waiting", "seeking", "ended", "emptied"]) {
   player.emit(event);
   assert.ok(
@@ -358,6 +367,32 @@ assert.equal(
   0,
   "a support probe completed after unmount must not create decoders",
 );
+// The export never uses the Full Mix, so a segment set to it must ask for the tracks behind it.
+const segments = ts.transpileModule(
+  readFileSync(
+    new URL("../Frontend/src/Context/SegmentsContext.tsx", import.meta.url),
+    "utf8",
+  ),
+  {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+    },
+  },
+).outputText;
+const context = { exports: {}, require: () => ({ createContext() {} }) };
+vm.runInNewContext(segments, context);
+const exported = (mix) =>
+  JSON.parse(JSON.stringify(context.exports.exportAudio(mix)));
+assert.deepEqual(exported({ mutedAudioTracks: [1, 2] }), {});
+assert.deepEqual(
+  exported({ mutedAudioTracks: [1, 2], audioTrackVolumes: { 0: 0.5, 1: 0.2 } }),
+  { audioTrackVolumes: { 1: 0.5, 2: 0.5 } },
+);
+const ownMix = { mutedAudioTracks: [0, 2], audioTrackVolumes: { 1: 0.2 } };
+assert.deepEqual(exported(ownMix), ownMix);
+assert.deepEqual(exported({}), {});
+
 console.log(
   "Playback regressions passed (pause, buffering, seek, end, late fetch, late resume, late initialization, drift, suspended output, and decoder errors).",
 );

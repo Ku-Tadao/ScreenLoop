@@ -68,6 +68,9 @@ internal static class MigrationService
                     Log.Error(ex, "Migration failed: {MigrationId}", migration.Id);
                 }
             }
+
+            // The library was loaded before the files moved
+            SettingsService.LoadContentFromFolderIntoState().GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -312,6 +315,7 @@ internal static class MigrationService
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to migrate game paths");
+            throw; // not applied: try again at the next start
         }
     }
 
@@ -379,7 +383,14 @@ internal static class MigrationService
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to migrate clip settings to CPU defaults");
+            throw; // not applied: try again at the next start
         }
+    }
+
+    // A step that is not marked as applied runs again at the next start and handles what is left.
+    private static void ThrowIfFailed(int errorCount)
+    {
+        if (errorCount > 0) throw new IOException($"{errorCount} item(s) could not be migrated");
     }
 
     // Migration 0006: Organize existing video files by game
@@ -471,7 +482,15 @@ internal static class MigrationService
                         // Update metadata with new file path
                         metadata.FilePath = newFilePath;
                         string updatedMetadataJson = JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true });
-                        File.WriteAllText(metadataFilePath, updatedMetadataJson);
+                        try
+                        {
+                            PathUtils.WriteAllTextAtomic(metadataFilePath, updatedMetadataJson);
+                        }
+                        catch
+                        {
+                            File.Move(newFilePath, currentFilePath); // or its details would point at nothing
+                            throw;
+                        }
 
                         movedCount++;
                         Log.Information("Successfully migrated: {FileName} -> {GameFolder}", fileName, sanitizedGameName);
@@ -485,10 +504,12 @@ internal static class MigrationService
             }
 
             Log.Information("File organization migration completed. Moved: {Moved}, Errors: {Errors}", movedCount, errorCount);
+            ThrowIfFailed(errorCount);
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to organize files by game");
+            throw; // not applied: try again at the next start
         }
     }
 
@@ -539,28 +560,15 @@ internal static class MigrationService
 
                 try
                 {
-                    // On Windows, renaming just for case change requires a two-step process
-                    // because the file system is case-insensitive
-                    if (actualFolderName.Equals(newFolderName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Case-only rename: use temp folder
-                        string tempPath = existingDir + "_temp_rename";
-                        Log.Information("Case-only rename: {OldPath} -> {TempPath} -> {NewPath}", existingDir, tempPath, newPath);
-                        Directory.Move(existingDir, tempPath);
-                        Directory.Move(tempPath, newPath);
-                    }
-                    else
-                    {
-                        // Different name, direct rename
-                        Log.Information("Renaming folder: {OldPath} -> {NewPath}", existingDir, newPath);
-                        Directory.Move(existingDir, newPath);
-                    }
+                    Log.Information("Renaming folder: {OldPath} -> {NewPath}", existingDir, newPath);
+                    Directory.Move(existingDir, newPath);
                     renamedCount++;
                     Log.Information("Successfully renamed folder: {OldName} -> {NewName}", actualFolderName, newFolderName);
                 }
                 catch (Exception ex)
                 {
                     errorCount++;
+                    folderRenames.Remove(actualFolderName); // its videos stay where they are, and so do their paths
                     Log.Error(ex, "Failed to rename folder: {OldPath} -> {NewPath}", existingDir, newPath);
                 }
             }
@@ -631,13 +639,14 @@ internal static class MigrationService
                             {
                                 metadata.FilePath = updatedFilePath;
                                 string updatedMetadataJson = JsonSerializer.Serialize(metadata, new JsonSerializerOptions { WriteIndented = true });
-                                File.WriteAllText(metadataFilePath, updatedMetadataJson);
+                                PathUtils.WriteAllTextAtomic(metadataFilePath, updatedMetadataJson);
                                 updatedCount++;
                                 Log.Debug("Updated file path in metadata: {Path}", metadataFilePath);
                             }
                         }
                         catch (Exception ex)
                         {
+                            errorCount++;
                             Log.Error(ex, "Failed to update metadata file path: {Path}", metadataFilePath);
                         }
                     }
@@ -646,10 +655,12 @@ internal static class MigrationService
             Log.Information("Updated {Count} metadata files with new folder paths", updatedCount);
 
             Log.Information("Video folder rename migration completed. Renamed: {Renamed}, Errors: {Errors}", renamedCount, errorCount);
+            ThrowIfFailed(errorCount);
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to rename video folders");
+            throw; // not applied: try again at the next start
         }
     }
 
@@ -868,12 +879,13 @@ internal static class MigrationService
                 Log.Warning(ex, "Error removing hidden attributes from folders");
             }
 
-            SettingsService.LoadContentFromFolderIntoState().GetAwaiter().GetResult();
             Log.Information("Metadata move migration completed. Moved files: {Moved}, Errors: {Errors}", movedCount, errorCount);
+            ThrowIfFailed(errorCount);
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Failed to move metadata to AppData");
+            throw; // not applied: try again at the next start
         }
     }
 }

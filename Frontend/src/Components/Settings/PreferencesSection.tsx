@@ -28,7 +28,7 @@ export default function PreferencesSection({ settings, updateSettings }: Prefere
         <SettingToggle
           name="runAsAdmin"
           label="Run as administrator"
-          help="Needed for hotkeys in games that run as administrator, like League of Legends via WeGame. Turning it on restarts ScreenLoop with a Windows admin prompt."
+          help="Needed for hotkeys in games that run as administrator, like League of Legends via WeGame. Turning it on shows a Windows admin prompt and restarts ScreenLoop; unsaved replay buffer footage is lost."
           checked={settings.runAsAdmin}
           onChange={(runAsAdmin) => updateSettings({ runAsAdmin })}
         />

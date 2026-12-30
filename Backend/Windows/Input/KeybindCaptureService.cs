@@ -56,6 +56,7 @@ namespace ScreenLoop.Backend.Windows.Input
         private const uint MOD_CONTROL = 0x0002;
         private const uint MOD_SHIFT = 0x0004;
         private const uint MOD_NOREPEAT = 0x4000;
+        private const uint EVENT_SYSTEM_DESKTOPSWITCH = 0x0020;
         private const uint RIDEV_INPUTSINK = 0x00000100;
         private const uint RID_INPUT = 0x10000003;
         private const int RIM_TYPEKEYBOARD = 1;
@@ -66,8 +67,10 @@ namespace ScreenLoop.Backend.Windows.Input
         private static HotkeyMessageWindow? _messageWindow;
         private static List<Keybind>? _cachedKeybindings;
         private static HashSet<int>? _boundMainKeys;
+        private static volatile bool _suspended;
         private static readonly Dictionary<int, KeybindAction> _registeredHotkeys = new Dictionary<int, KeybindAction>();
         private static readonly HashSet<int> _rawPressedKeys = new HashSet<int>();
+        private static readonly WinEventProc _desktopSwitchProc = (_, _, _, _, _, _, _) => _rawPressedKeys.Clear();
         private static readonly object HotkeyLock = new object();
         private static readonly int[] _pressedKeys = new int[4];
         private static KeybindAction? _lastAction;
@@ -81,6 +84,8 @@ namespace ScreenLoop.Backend.Windows.Input
             _messageWindow = new HotkeyMessageWindow();
             RegisterHotkeys();
             RegisterRawInput(_messageWindow.Handle);
+            // Ctrl+Alt+Del and UAC prompts switch desktops, and keys released there are never reported here.
+            SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, IntPtr.Zero, _desktopSwitchProc, 0, 0, 0);
             Application.Run();
         }
 
@@ -90,9 +95,17 @@ namespace ScreenLoop.Backend.Windows.Input
             UnhookWindowsHookEx(_hookID);
         }
 
+        /// <summary>Silences every shortcut while the settings page records a new one.</summary>
+        public static void SetSuspended(bool suspended)
+        {
+            if (_suspended == suspended) return;
+            _suspended = suspended;
+            RefreshKeybindingsCache();
+        }
+
         public static void RefreshKeybindingsCache()
         {
-            var keybindings = Settings.Instance.Keybindings?.Where(k => k.Enabled).ToList();
+            var keybindings = _suspended ? null : Settings.Instance.Keybindings?.Where(k => k.Enabled).ToList();
             _cachedKeybindings = keybindings;
 
             if (keybindings != null && keybindings.Count > 0)
@@ -144,6 +157,9 @@ namespace ScreenLoop.Backend.Windows.Input
         private delegate IntPtr LowLevelKeyboardProc(
             int nCode, IntPtr wParam, IntPtr lParam);
 
+        private delegate void WinEventProc(
+            IntPtr hook, uint eventType, IntPtr window, int objectId, int childId, uint thread, uint time);
+
         private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             if (nCode >= 0 && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN))
@@ -161,6 +177,14 @@ namespace ScreenLoop.Backend.Windows.Input
                     return CallNextHookEx(_hookID, nCode, wParam, lParam);
                 }
 
+                // Windows updates the key's state after this returns, so a key that is already down is
+                // a held key repeating, which must not save or toggle again.
+                var keybindings = _cachedKeybindings;
+                if (keybindings == null || (GetAsyncKeyState(vkCode) & KEY_PRESSED_MASK) != 0)
+                {
+                    return CallNextHookEx(_hookID, nCode, wParam, lParam);
+                }
+
                 // GetKeyState would read this thread's own (stale) input state; the hook thread never has focus.
                 bool ctrlPressed = (GetAsyncKeyState(VK_CONTROL) & KEY_PRESSED_MASK) != 0;
                 bool altPressed = (GetAsyncKeyState(VK_ALT) & KEY_PRESSED_MASK) != 0;
@@ -172,7 +196,6 @@ namespace ScreenLoop.Backend.Windows.Input
                 if (shiftPressed) _pressedKeys[pressedCount++] = VK_SHIFT;
                 _pressedKeys[pressedCount++] = vkCode;
 
-                var keybindings = _cachedKeybindings!;
                 foreach (var keybind in keybindings)
                 {
                     if (DoKeysMatch(keybind.Keys, pressedCount))
@@ -339,7 +362,8 @@ namespace ScreenLoop.Backend.Windows.Input
                     return;
                 }
 
-                _rawPressedKeys.Add(vk);
+                if (!_rawPressedKeys.Add(vk))
+                    return; // a held key repeating
 
                 var boundKeys = _boundMainKeys;
                 if (boundKeys == null || !boundKeys.Contains(vk))
@@ -568,6 +592,9 @@ namespace ScreenLoop.Backend.Windows.Input
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool RegisterRawInputDevices([In] RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr module, WinEventProc proc, uint process, uint thread, uint flags);
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);

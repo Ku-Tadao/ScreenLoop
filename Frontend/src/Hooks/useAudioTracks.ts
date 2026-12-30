@@ -12,13 +12,10 @@ export interface AudioTrackState {
   tracks: AudioTrackInfo[];
   volumes: Record<number, number>;
   mutedTracks: Set<number>;
-  soloTrack: number | null;
   masterMuted: boolean;
   masterVolume: number;
   setTrackVolume: (index: number, volume: number) => void;
   toggleTrackMute: (index: number) => void;
-  setMutedTracks: (muted: Set<number>) => void;
-  toggleSolo: (index: number) => void;
   setMasterMuted: (muted: boolean) => void;
   setMasterVolume: (vol: number) => void;
   setMuteOverride: (mutedIndices: number[] | null) => void;
@@ -45,7 +42,7 @@ interface AudioTrackData {
 
 const LOOKAHEAD_SECONDS = 2;
 const CHUNK_SIZE = 2 * 1024 * 1024;
-const SAMPLES_PER_BATCH = 100;
+const BATCH_SECONDS = 2;
 // Audio this far from the picture is noticeable, so it is worth the short gap a resync costs.
 const MAX_DRIFT_SECONDS = 0.15;
 
@@ -79,6 +76,9 @@ function computePrimingMicros(
   return 0;
 }
 
+const sampleTime = (td: AudioTrackData, i: number) =>
+  td.cts[i] / td.timescale - td.primingMicros / 1_000_000;
+
 function seekCursor(td: AudioTrackData, timeSec: number): number {
   const targetRaw = (timeSec + td.primingMicros / 1_000_000) * td.timescale;
   let lo = 0;
@@ -99,7 +99,6 @@ export function useAudioTracks(
   const [tracks, setTracks] = useState<AudioTrackInfo[]>([]);
   const [volumes, setVolumes] = useState<Record<number, number>>({});
   const [mutedTracks, setMutedTracks] = useState<Set<number>>(new Set());
-  const [soloTrack, setSoloTrack] = useState<number | null>(null);
   const [masterMuted, setMasterMutedState] = useState(false);
   const [masterVolume, setMasterVolumeState] = useState(1);
   const isMultiTrack = tracks.length > 1;
@@ -122,9 +121,9 @@ export function useAudioTracks(
   const masterVolumeRef = useRef(1);
   const muteOverrideRef = useRef<Set<number> | null>(null);
   const volumeOverrideRef = useRef<Record<number, number> | null>(null);
-  const latestRef = useRef({ mutedTracks, soloTrack, volumes });
+  const latestRef = useRef({ mutedTracks, volumes });
   useLayoutEffect(() => {
-    latestRef.current = { mutedTracks, soloTrack, volumes };
+    latestRef.current = { mutedTracks, volumes };
   });
 
   const applyMuting = useCallback(() => {
@@ -132,19 +131,14 @@ export function useAudioTracks(
     const master = masterGainRef.current;
     if (!ctx || !master) return;
     const now = ctx.currentTime;
-    const { mutedTracks: defaultMuted, soloTrack: solo, volumes: vols } = latestRef.current;
+    const { mutedTracks: defaultMuted, volumes: vols } = latestRef.current;
     const effectiveMuted = muteOverrideRef.current ?? defaultMuted;
     const effectiveVolumes = volumeOverrideRef.current ?? vols;
 
     master.gain.setTargetAtTime(masterMutedRef.current ? 0 : masterVolumeRef.current, now, 0.005);
 
     for (const td of trackDataRef.current.values()) {
-      let muted: boolean;
-      if (solo !== null) {
-        muted = td.ScreenLoopIndex !== solo;
-      } else {
-        muted = effectiveMuted.has(td.ScreenLoopIndex);
-      }
+      const muted = effectiveMuted.has(td.ScreenLoopIndex);
       const vol = effectiveVolumes[td.ScreenLoopIndex] ?? 1;
       td.gainNode.gain.setTargetAtTime(muted ? 0 : vol, now, 0.005);
     }
@@ -278,29 +272,42 @@ export function useAudioTracks(
         const playhead = vid.currentTime;
         const rate = playbackRateRef.current || 1;
 
-        let target: AudioTrackData | null = null;
-        let minAhead = LOOKAHEAD_SECONDS;
-        for (const td of trackDataRef.current.values()) {
-          if (td.cursor >= td.sampleCount || td.decoder.state === 'closed') continue;
-          const nextCtsSec = td.cts[td.cursor] / td.timescale - td.primingMicros / 1_000_000;
-          const ahead = (nextCtsSec - playhead) / rate;
-          if (ahead >= LOOKAHEAD_SECONDS) continue;
-          if (ahead < minAhead) {
-            minAhead = ahead;
-            target = td;
-          }
+        const live = [...trackDataRef.current.values()].filter(
+          (td) => td.cursor < td.sampleCount && td.decoder.state !== 'closed',
+        );
+        const next = Math.min(...live.map((td) => sampleTime(td, td.cursor)));
+        if ((next - playhead) / rate >= LOOKAHEAD_SECONDS) break;
+
+        // The picture and all tracks are interleaved in the file, so the bytes that span two
+        // seconds of one track hold the other tracks too. Fetched per track, those same bytes
+        // were read again for each one; ranges that overlap are read once instead.
+        const batches = live
+          .map((td) => {
+            let end = td.cursor;
+            let from = Infinity;
+            let to = 0;
+            for (; end < td.sampleCount && sampleTime(td, end) < next + BATCH_SECONDS; end++) {
+              from = Math.min(from, td.offsets[end]);
+              to = Math.max(to, td.offsets[end] + td.sizes[end]);
+            }
+            return { td, end, from, to };
+          })
+          .filter((batch) => batch.end > batch.td.cursor)
+          .sort((a, b) => a.from - b.from);
+        const ranges: { from: number; to: number; batches: typeof batches }[] = [];
+        for (const batch of batches) {
+          const last = ranges[ranges.length - 1];
+          if (last && batch.from <= last.to) {
+            last.to = Math.max(last.to, batch.to);
+            last.batches.push(batch);
+          } else ranges.push({ from: batch.from, to: batch.to, batches: [batch] });
         }
 
-        if (!target) break;
-
-        const batchStart = target.cursor;
-        const batchEnd = Math.min(batchStart + SAMPLES_PER_BATCH, target.sampleCount);
-        const rangeStart = target.offsets[batchStart];
-        const rangeEnd = target.offsets[batchEnd - 1] + target.sizes[batchEnd - 1] - 1;
-
-        let ab: ArrayBuffer;
+        let buffers: ArrayBuffer[];
         try {
-          ab = await rangeFetch(rangeStart, rangeEnd, signal);
+          buffers = await Promise.all(
+            ranges.map(({ from, to }) => rangeFetch(from, to - 1, signal)),
+          );
         } catch (err) {
           if ((err as { name?: string }).name === 'AbortError') return;
           console.warn('[useAudioTracks] pump fetch failed', err);
@@ -309,40 +316,34 @@ export function useAudioTracks(
         if (signal.aborted || vid.paused || !playbackActiveRef.current) return;
         if (generationRef.current !== startGen) continue;
 
-        const view = new Uint8Array(ab);
-        for (let i = batchStart; i < batchEnd; i++) {
-          const localOffset = target.offsets[i] - rangeStart;
-          const size = target.sizes[i];
-          const sliceBytes = view.subarray(localOffset, localOffset + size);
-          const tsMicros = Math.round((target.cts[i] / target.timescale) * 1_000_000);
-          const nextRawCts =
-            i + 1 < target.sampleCount
-              ? target.cts[i + 1]
-              : target.cts[i] +
-                (i > 0 ? target.cts[i] - target.cts[i - 1] : target.timescale * 0.02);
-          const durMicros = Math.max(
-            1,
-            Math.round(((nextRawCts - target.cts[i]) / target.timescale) * 1_000_000),
-          );
-          let chunk: EncodedAudioChunk;
-          try {
-            chunk = new EncodedAudioChunk({
-              type: 'key',
-              timestamp: tsMicros,
-              duration: durMicros,
-              data: sliceBytes,
-            });
-          } catch (err) {
-            console.warn('[useAudioTracks] build chunk failed', err);
-            continue;
+        ranges.forEach((range, r) => {
+          const view = new Uint8Array(buffers[r]);
+          for (const { td, end } of range.batches) {
+            for (let i = td.cursor; i < end; i++) {
+              const localOffset = td.offsets[i] - range.from;
+              const nextRawCts =
+                i + 1 < td.sampleCount
+                  ? td.cts[i + 1]
+                  : td.cts[i] + (i > 0 ? td.cts[i] - td.cts[i - 1] : td.timescale * 0.02);
+              try {
+                td.decoder.decode(
+                  new EncodedAudioChunk({
+                    type: 'key',
+                    timestamp: Math.round((td.cts[i] / td.timescale) * 1_000_000),
+                    duration: Math.max(
+                      1,
+                      Math.round(((nextRawCts - td.cts[i]) / td.timescale) * 1_000_000),
+                    ),
+                    data: view.subarray(localOffset, localOffset + td.sizes[i]),
+                  }),
+                );
+              } catch (err) {
+                console.warn('[useAudioTracks] decode failed', err);
+              }
+            }
+            td.cursor = end;
           }
-          try {
-            target.decoder.decode(chunk);
-          } catch (err) {
-            console.warn('[useAudioTracks] decode failed', err);
-          }
-        }
-        target.cursor = batchEnd;
+        });
       }
     } finally {
       if (abortRef.current?.signal === signal) pumpingRef.current = false;
@@ -639,7 +640,6 @@ export function useAudioTracks(
       setTracks(displayTracks);
       setVolumes(initialVolumes);
       setMutedTracks(new Set([0]));
-      setSoloTrack(null);
 
       const vid = videoRef.current;
       const startTime = vid?.currentTime ?? 0;
@@ -792,7 +792,7 @@ export function useAudioTracks(
 
   useEffect(() => {
     applyMuting();
-  }, [volumes, mutedTracks, soloTrack, tracks, applyMuting]);
+  }, [volumes, mutedTracks, tracks, applyMuting]);
 
   const setTrackVolume = useCallback((index: number, volume: number) => {
     const clamped = Math.max(0, Math.min(1, volume));
@@ -819,14 +819,6 @@ export function useAudioTracks(
       next.add(0);
       return next;
     });
-  }, []);
-
-  const replaceMutedTracks = useCallback((muted: Set<number>) => {
-    setMutedTracks(muted);
-  }, []);
-
-  const toggleSolo = useCallback((index: number) => {
-    setSoloTrack((prev) => (prev === index ? null : index));
   }, []);
 
   const setMasterMuted = useCallback(
@@ -868,13 +860,10 @@ export function useAudioTracks(
     tracks,
     volumes,
     mutedTracks,
-    soloTrack,
     masterMuted,
     masterVolume,
     setTrackVolume,
     toggleTrackMute,
-    setMutedTracks: replaceMutedTracks,
-    toggleSolo,
     setMasterMuted,
     setMasterVolume,
     setMuteOverride,

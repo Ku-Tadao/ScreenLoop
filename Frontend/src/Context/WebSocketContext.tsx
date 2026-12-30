@@ -92,7 +92,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     heartbeat: {
       message: 'ping',
       returnMessage: 'pong',
-      timeout: 30000,
+      // A hidden window's timers run once a minute, so anything under that would drop a healthy
+      // connection every minute and load the whole library again.
+      timeout: 90000,
       interval: 15000,
     },
   });

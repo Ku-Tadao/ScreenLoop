@@ -18,8 +18,12 @@ export default function ImportCard({ importItem }: { importItem: ImportProgress 
               : `Importing ${currentFileIndex} of ${totalFiles}`}
         </span>
       </div>
-      <p className="mt-1 truncate text-xs text-screen-muted" title={fileName}>
-        {fileName}
+      {/* The closing message counts the files that failed, which "Import complete" would hide. */}
+      <p
+        className={`mt-1 text-xs text-screen-muted ${status === 'done' ? '' : 'truncate'}`}
+        title={fileName}
+      >
+        {status === 'done' ? message || fileName : fileName}
       </p>
       {status === 'importing' && (
         <div className="mt-2 flex items-center gap-2">

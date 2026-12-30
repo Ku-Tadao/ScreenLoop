@@ -1,66 +1,13 @@
-import { useState, type KeyboardEvent } from 'react';
+import { useEffect, useState, type KeyboardEvent } from 'react';
 import { Settings as SettingsType, KeybindAction } from '../../Models/types';
+import { formatKeys } from '../../Utils/KeyNames';
+import { sendMessageToBackend } from '../../Utils/MessageUtils';
 import { SettingWarning } from './Rows';
 
 interface KeybindingsSectionProps {
   settings: SettingsType;
   updateSettings: (updates: Partial<SettingsType>) => void;
 }
-
-const getKeyName = (keyCode: number): string => {
-  // Function keys F1-F24
-  if (keyCode >= 112 && keyCode <= 135) return `F${keyCode - 111}`;
-
-  // Special keys
-  const keyMap: Record<number, string> = {
-    8: 'Backspace',
-    9: 'Tab',
-    13: 'Enter',
-    16: 'Shift',
-    17: 'Ctrl',
-    18: 'Alt',
-    19: 'Pause',
-    20: 'Caps Lock',
-    27: 'Esc',
-    32: 'Space',
-    33: 'PgUp',
-    34: 'PgDn',
-    35: 'End',
-    36: 'Home',
-    37: '←',
-    38: '↑',
-    39: '→',
-    40: '↓',
-    44: 'PrtSc',
-    45: 'Insert',
-    46: 'Delete',
-    91: 'Win',
-    106: 'Num *',
-    107: 'Num +',
-    109: 'Num -',
-    110: 'Num .',
-    111: 'Num /',
-    144: 'Num Lock',
-    145: 'Scroll Lock',
-    186: ';',
-    187: '=',
-    188: ',',
-    189: '-',
-    190: '.',
-    191: '/',
-    192: '`',
-    219: '[',
-    220: '\\',
-    221: ']',
-    222: "'",
-  };
-
-  if (keyCode >= 48 && keyCode <= 57) return String.fromCharCode(keyCode); // 0-9
-  if (keyCode >= 96 && keyCode <= 105) return `Num ${keyCode - 96}`;
-  if (keyCode >= 65 && keyCode <= 90) return String.fromCharCode(keyCode); // A-Z
-
-  return keyMap[keyCode] || `Key(${keyCode})`;
-};
 
 const getVirtualKeyCode = (e: KeyboardEvent): number => {
   const numpadMatch = /^Numpad([0-9])$/.exec(e.code);
@@ -102,14 +49,20 @@ const getHeldModifiers = (event: KeyboardEvent): number[] => [
   ...(event.shiftKey ? [16] : []),
 ];
 
-const formatKeys = (keys: number[]) => keys.map(getKeyName).join(' + ');
-
 // Keys that put a character in a text field: space, digits, letters, numpad and punctuation.
 const isTypingKey = (key: number) =>
   key === 32 || (key >= 48 && key <= 90) || (key >= 96 && key <= 111) || (key >= 186 && key <= 222);
 
 export default function KeybindingsSection({ settings, updateSettings }: KeybindingsSectionProps) {
   const [capturing, setCapturing] = useState<number | null>(null);
+  const isCapturing = capturing !== null;
+
+  // Pressing keys for a new shortcut must not also run the current ones
+  useEffect(() => {
+    if (!isCapturing) return;
+    sendMessageToBackend('SuspendHotkeys', { suspended: true });
+    return () => sendMessageToBackend('SuspendHotkeys', { suspended: false });
+  }, [isCapturing]);
   const [pressedKeys, setPressedKeys] = useState<number[]>([]);
 
   const updateKeybind = (index: number, change: Partial<(typeof settings.keybindings)[number]>) =>

@@ -3,7 +3,6 @@ import {
   Settings as SettingsType,
   GpuVendor,
   ClipFPS,
-  ClipPreset,
   ClipQualityPreset,
   ClipResolution,
   ClipAudioCodec,
@@ -83,30 +82,15 @@ export default function ClipSettingsSection({
 
     switch (gpuVendor) {
       case GpuVendor.Nvidia:
-        // AV1 NVENC uses different presets (p1-p7)
-        if (codec === 'av1') {
-          return [
-            { value: 'p1', label: 'P1 (Fastest)' },
-            { value: 'p2', label: 'P2' },
-            { value: 'p3', label: 'P3' },
-            { value: 'p4', label: 'P4 (Balanced)' },
-            { value: 'p5', label: 'P5' },
-            { value: 'p6', label: 'P6' },
-            { value: 'p7', label: 'P7 (Slowest/Best Quality)' },
-          ];
-        }
+        // The bundled FFmpeg no longer knows the old names (hq, bd, ll, lossless...).
         return [
-          { value: 'slow', label: 'Slow' },
-          { value: 'medium', label: 'Medium' },
-          { value: 'fast', label: 'Fast' },
-          { value: 'hp', label: 'High Performance' },
-          { value: 'hq', label: 'High Quality' },
-          { value: 'bd', label: 'Blu-ray Disk' },
-          { value: 'll', label: 'Low Latency' },
-          { value: 'llhq', label: 'Low Latency High Quality' },
-          { value: 'llhp', label: 'Low Latency High Performance' },
-          { value: 'lossless', label: 'Lossless' },
-          { value: 'losslesshp', label: 'Lossless High Performance' },
+          { value: 'p1', label: 'P1 (Fastest)' },
+          { value: 'p2', label: 'P2' },
+          { value: 'p3', label: 'P3' },
+          { value: 'p4', label: 'P4 (Balanced)' },
+          { value: 'p5', label: 'P5' },
+          { value: 'p6', label: 'P6' },
+          { value: 'p7', label: 'P7 (Slowest/Best Quality)' },
         ];
       case GpuVendor.AMD:
         return [
@@ -171,8 +155,8 @@ export default function ClipSettingsSection({
   return (
     <section>
       <p className="setting-help">
-        Used when you export or compress a clip. Small file, Standard and High quality encode on the
-        CPU. Custom shows every option.
+        Used when you export or compress a clip. Compressing keeps the frame rate. Small file,
+        Standard and High quality encode on the CPU. Custom shows every option.
       </p>
       <RadioGroup
         label="Clip export quality"
@@ -209,14 +193,14 @@ export default function ClipSettingsSection({
                   // Set default preset based on GPU vendor
                   switch (appState.gpuVendor) {
                     case GpuVendor.AMD:
-                      newSettings.clipPreset = 'transcoding' as ClipPreset;
+                      newSettings.clipPreset = 'transcoding';
                       break;
                     case GpuVendor.Intel:
-                      newSettings.clipPreset = 'medium' as ClipPreset;
+                      newSettings.clipPreset = 'medium';
                       break;
                     case GpuVendor.Nvidia:
                     default:
-                      newSettings.clipPreset = codec === 'av1' ? 'p4' : 'medium';
+                      newSettings.clipPreset = 'p4';
                       break;
                   }
                 }
@@ -228,7 +212,10 @@ export default function ClipSettingsSection({
               }}
             />
           </SettingRow>
-          <SettingRow label="Codec">
+          <SettingRow
+            label="Codec"
+            help="H.264 plays almost everywhere. H.265 and AV1 make smaller files at the same quality."
+          >
             <DropdownSelect
               ariaLabel="Clip codec"
               items={[
@@ -255,31 +242,23 @@ export default function ClipSettingsSection({
                 if (settings.clipEncoder === 'cpu') {
                   if (newCodec === 'av1') {
                     // 0 is the quality-based mode, which the user picked: keep it across codecs.
-                    updates.clipPreset = 'svt-6' as ClipPreset;
+                    updates.clipPreset = 'svt-6';
                     if (settings.clipVideoBitrate > 0) updates.clipVideoBitrate = 400;
                     if (settings.clipQualityCpu < 24) updates.clipQualityCpu = 30;
-                  } else if (String(settings.clipPreset).startsWith('svt-')) {
-                    updates.clipPreset = 'veryfast' as ClipPreset;
+                  } else if (settings.clipPreset.startsWith('svt-')) {
+                    updates.clipPreset = 'veryfast';
                     if (settings.clipVideoBitrate > 0)
                       updates.clipVideoBitrate = newCodec === 'h265' ? 4000 : 8000;
                   }
                 }
 
-                // Auto-adjust preset when switching to/from AV1 on NVIDIA
-                if (settings.clipEncoder === 'gpu' && appState.gpuVendor === GpuVendor.Nvidia) {
-                  if (
-                    newCodec === 'av1' &&
-                    !['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].includes(settings.clipPreset)
-                  ) {
-                    // Switching to AV1, set default AV1 preset
-                    updates.clipPreset = 'p4' as ClipPreset;
-                  } else if (
-                    newCodec !== 'av1' &&
-                    ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].includes(settings.clipPreset)
-                  ) {
-                    // Switching from AV1 to H.264/H.265, set default preset
-                    updates.clipPreset = 'hq' as ClipPreset;
-                  }
+                // A preset saved by an older version may not exist for the new codec.
+                if (
+                  settings.clipEncoder === 'gpu' &&
+                  appState.gpuVendor === GpuVendor.Nvidia &&
+                  !['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].includes(settings.clipPreset)
+                ) {
+                  updates.clipPreset = 'p4';
                 }
 
                 updateSettings(updates);
@@ -297,12 +276,16 @@ export default function ClipSettingsSection({
               )}
               value={settings.clipPreset}
               placeholder="Choose a compatible encoding mode"
-              onChange={(val) => updateSettings({ clipPreset: val as ClipPreset })}
+              onChange={(val) => updateSettings({ clipPreset: val })}
             />
           </SettingRow>
           <SettingRow
             label="Video bitrate"
-            help="A target bitrate sets the file size and replaces the quality value. Quality-based lets the size vary with the content."
+            help={
+              settings.clipVideoBitrate > 0
+                ? `About ${Math.round((settings.clipVideoBitrate * 60) / 8000)} MB per minute of video.`
+                : 'File size varies with the content. Choose a bitrate to make it predictable.'
+            }
           >
             <DropdownSelect
               ariaLabel="Clip video bitrate"
@@ -432,7 +415,10 @@ export default function ClipSettingsSection({
               onChange={(val) => updateSettings({ clipFps: Number(val) as ClipFPS })}
             />
           </SettingRow>
-          <SettingRow label="Audio codec">
+          <SettingRow
+            label="Audio codec"
+            help="AAC plays in more apps. Opus sounds better at low bitrates."
+          >
             <DropdownSelect
               ariaLabel="Clip audio codec"
               items={[

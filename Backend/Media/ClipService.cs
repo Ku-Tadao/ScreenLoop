@@ -155,12 +155,7 @@ namespace ScreenLoop.Backend.Media
                         }
                         if (!File.Exists(inputFilePath))
                         {
-                            if (sizeLimitBytes.HasValue)
-                                throw new FileNotFoundException($"Source file for {segment.FileName} is missing.");
-
-                            Log.Information($"Input video file not found: {inputFilePath}");
-                            segmentIndex++;
-                            continue;
+                            throw new FileNotFoundException($"Source file for {segment.FileName} is missing.");
                         }
 
                         string tempFileName = PathUtils.Combine(outputFolder, $"{Guid.NewGuid()}{WorkFileSuffix}");
@@ -187,13 +182,6 @@ namespace ScreenLoop.Backend.Media
                         segmentIndex++;
                     }
 
-                    if (!tempClipFiles.Any())
-                    {
-                        Log.Error("No valid clips were extracted.");
-                        await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = -1, segments, error = "No valid clips were extracted" });
-                        return;
-                    }
-
                     await MessageService.SendFrontendMessage("ClipProgress", new { id, progress = progressEnd, segments });
                     if (tempClipFiles.Count == 1)
                     {
@@ -210,8 +198,7 @@ namespace ScreenLoop.Backend.Media
                         if (unionAudioLayout != null)
                         {
                             // Re-encode multi-track audio to fix DTS misalignment between streams.
-                            string audioBitrate = EncodingArgs.GetAudioBitrate(settings, audioKbps);
-                            concatArgs = $"-map 0 -c:v copy -c:a aac -b:a {audioBitrate} {EncodingArgs.GetTrackTitleArgs(unionAudioLayout)}";
+                            concatArgs = $"-map 0 -c:v copy {EncodingArgs.GetAudioCodecArgs(settings, audioKbps)} {EncodingArgs.GetTrackTitleArgs(unionAudioLayout)}";
                         }
 
                         await RunClipEncode(id,
@@ -253,9 +240,10 @@ namespace ScreenLoop.Backend.Media
                 await EnsureFileReady(outputFilePath);
                 _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 98, segments });
 
-                await ContentService.CreateMetadataFile(outputFilePath, Content.ContentType.Clip, firstSegment?.Game!, null, firstSegment?.Title, igdbId: firstSegment?.IgdbId, audioTrackNames: unionAudioLayout, isFavorite: true);
-                await ContentService.CreateThumbnail(outputFilePath, Content.ContentType.Clip);
-                await ContentService.CreateWaveformFile(outputFilePath, Content.ContentType.Clip);
+                bool metadataSaved = await ContentService.CreateMetadataFile(outputFilePath, Content.ContentType.Clip, firstSegment?.Game!, null, firstSegment?.Title, igdbId: firstSegment?.IgdbId, audioTrackNames: unionAudioLayout, isFavorite: true);
+                if (!metadataSaved)
+                    throw new IOException("The clip was saved, but its details were not. Restart ScreenLoop to add it to the library.");
+                await ContentService.CreateThumbnailAndWaveform(outputFilePath, Content.ContentType.Clip);
 
                 _ = MessageService.SendFrontendMessage("ClipProgress", new { id, progress = 99, segments });
 

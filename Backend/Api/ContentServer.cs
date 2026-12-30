@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using Serilog;
 using System.Net;
 using System.Web;
@@ -15,6 +16,9 @@ namespace ScreenLoop.Backend.Api
         private static string? _trustedOrigin;
         // Each on-demand thumbnail is an ffmpeg process, and a page can ask for dozens at once.
         private static readonly SemaphoreSlim _thumbnailSlots = new(4);
+        // Per missing file, so requests for the same one wait for one attempt and a broken video costs
+        // one attempt per run of the app.
+        private static readonly ConcurrentDictionary<string, Lazy<Task>> _previewRetries = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// Set when the listener could not start. The frontend is not connected yet at that
@@ -186,6 +190,7 @@ namespace ScreenLoop.Backend.Api
             var response = context.Response;
 
             string? input = ValidateUserPath(rawInput);
+            if (input != null) await CreateMissingPreview(input);
             if (input == null || !File.Exists(input))
             {
                 Log.Warning("Thumbnail request file not found or invalid: {Input}", rawInput);
@@ -257,9 +262,8 @@ namespace ScreenLoop.Backend.Api
                 if (jpegBytes.Length > 0)
                 {
                     response.ContentType = "image/jpeg";
-                    response.AddHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-                    response.AddHeader("Pragma", "no-cache");
-                    response.AddHeader("Expires", "0");
+                    // A recording never changes under its name, and every frame costs an ffmpeg start.
+                    response.AddHeader("Cache-Control", "private, max-age=86400");
                     response.ContentLength64 = jpegBytes.Length;
                     await response.OutputStream.WriteAsync(jpegBytes, 0, jpegBytes.Length);
                 }
@@ -276,6 +280,41 @@ namespace ScreenLoop.Backend.Api
             }
         }
 
+        /// <summary>
+        /// Creates the thumbnail or waveform of a video in the library when it is missing, because it
+        /// failed when the video was saved or was deleted since.
+        /// </summary>
+        private static async Task CreateMissingPreview(string path)
+        {
+            if (File.Exists(path)) return;
+
+            bool Is(string folder, string file) => string.Equals(Path.GetFullPath(Path.Combine(folder, file)), path, StringComparison.OrdinalIgnoreCase);
+            foreach (var video in AppState.Instance.Content)
+            {
+                Func<Task> create;
+                if (Is(FolderNames.GetThumbnailsFolderPath(video.Type), $"{video.FileName}.jpeg"))
+                    create = () => ContentService.CreateThumbnail(video.FilePath, video.Type);
+                else if (Is(FolderNames.GetWaveformsFolderPath(video.Type), $"{video.FileName}.peaks.json"))
+                    create = () => ContentService.CreateWaveformFile(video.FilePath, video.Type);
+                else
+                    continue;
+
+                await _previewRetries.GetOrAdd(path, _ => new Lazy<Task>(async () =>
+                {
+                    await _thumbnailSlots.WaitAsync();
+                    try
+                    {
+                        await create();
+                    }
+                    finally
+                    {
+                        _thumbnailSlots.Release();
+                    }
+                })).Value;
+                return;
+            }
+        }
+
         private static async Task HandleContentRequest(HttpListenerContext context)
         {
             var query = HttpUtility.ParseQueryString(context.Request?.Url?.Query ?? "");
@@ -283,6 +322,7 @@ namespace ScreenLoop.Backend.Api
             var response = context.Response;
 
             string? fileName = ValidateUserPath(rawInput);
+            if (fileName != null) await CreateMissingPreview(fileName);
             if (fileName == null || !File.Exists(fileName))
             {
                 response.StatusCode = (int)HttpStatusCode.NotFound;
